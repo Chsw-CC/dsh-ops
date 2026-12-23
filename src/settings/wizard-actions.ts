@@ -1,5 +1,5 @@
 /**
- * The catalog wizard: list routes, ask one model, write what survives the parser.
+ * The catalog wizard: list routes, ask one model, review and save validated changes.
  *
  * This is the only place in the package that spends an operator's model quota, so it
  * is built to fail closed: no route or no catalog path means no call, and a call that
@@ -12,27 +12,43 @@
  * @module dsh-ops/settings/wizard-actions
  */
 import path from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { service } from '../adapter/dsh/host.js'
+import { LOCK_ALWAYS_VISIBLE, LOCK_CORE_OFFICIAL_TOOLS } from '../ptc/surface-lock.js'
+import { candidate, nextBatch, type Candidate } from './maintenance-batch.js'
+import { propose } from './maintenance-model.js'
+import { verifyBindings } from './maintenance-verify.js'
+import { parseMaintenance, type MaintenanceRequest, type MaintenanceReport } from './maintenance-contract.js'
 import type { Context } from '../adapter/dsh/types.js'
-import { CATALOG_EXECUTORS, loadToolIndex, parseToolIndex } from '../ptc/tool-index.js'
+import { isMissingToolReader, toolCatalog } from '../adapter/dsh/tools-compat.js'
+import { CATALOG_EXECUTORS, catalogEventPath, DEFAULT_CATALOG_FILE, loadToolIndex, MAX_ENTRIES, MAX_FILE_BYTES, parseToolIndex } from '../ptc/tool-index.js'
 import { dshHome } from '../paths.js'
 import { resolveModeConfig } from '../presets/config.js'
 import { effectiveMode, resolveMergedConfig } from './merged.js'
 import { enumerableHostTools } from './wizard-tools.js'
 import { WIZARD_SYSTEM, wizardUserMessage } from './wizard-prompt.js'
 import { parseWizardAnswer } from './wizard-parse.js'
-import { catalogDocument, readCatalog, resolveCatalogTarget, writeCatalogAtomic } from './wizard-file.js'
+import { readCatalog, readExisting, resolveCatalogTarget, writeCatalogAtomic, type CatalogTarget } from './wizard-file.js'
+import { planCatalog, type CatalogPlan } from './wizard-merge.js'
 import { wizardKey } from './wizard-contract.js'
-import type { WizardCatalog, WizardChoice, WizardResult, WizardModel } from './wizard-contract.js'
+import type { WizardCatalog, WizardChoice, WizardDecision, WizardResult, WizardModel, WizardTarget } from './wizard-contract.js'
 
 /** The model service this module needs; narrowed because the plugin cannot use the host types. */
 export interface WizardLlm {
   listProviders(): readonly { id: string; name?: string }[]
   listModels(provider: string): Promise<readonly { id: string; name?: string }[]>
-  stream(options: Record<string, unknown>): AsyncIterable<{ type: string; text?: string; reason?: { kind?: string } }>
+  stream(options: Record<string, unknown>): AsyncIterable<{ type: string; text?: string; block?: { type: string; name?: string; arguments?: string }; reason?: { kind?: string } }>
 }
 
 /** The tool registry slice the enumeration needs. */
-export interface WizardToolRegistry { definitions(): readonly { name: string; description?: string }[] }
+type WizardDefinitions = readonly { name: string; description?: string }[]
+export interface WizardToolRegistry {
+  definitions?(): WizardDefinitions
+  getAll?(): WizardDefinitions
+  setHosts?: unknown
+  registered?: unknown
+  registrations?: { getAll?(): WizardDefinitions }
+}
 
 /** The settings service, narrowed to the one write the wizard performs. */
 export interface WizardSettings { update(namespace: string, value: unknown): Promise<unknown> }
@@ -45,6 +61,8 @@ export interface WizardActionOptions {
   env?: NodeJS.ProcessEnv
   /** Wall-clock budget of one model call. */
   timeoutMs?: number
+  /** Clock used for one-use catalog previews. */
+  now?: () => number
   /** Injected in tests; each defaults to the host service of that name. */
   llm?: () => WizardLlm | undefined
   tools?: () => WizardToolRegistry | undefined
@@ -54,16 +72,42 @@ export interface WizardActionOptions {
 /** The file the operator's last route is remembered in, under the DSH home. */
 const MEMORY = path.join('dsh-ops', 'wizard.json')
 /** The catalog the wizard writes when the row names none; also what it then configures. */
-export const WIZARD_CATALOG_FILE = 'ops-tools.user.json'
+export const WIZARD_CATALOG_FILE = DEFAULT_CATALOG_FILE
 const MAX_PROVIDERS = 20
 const MAX_MODELS = 200
 const DEFAULT_TIMEOUT_MS = 120_000
 
 const text = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
+/** A single, short-lived preview. Only its ID and the diff leave this service. */
+interface PendingCatalog {
+  target: CatalogTarget
+  configured?: string
+  choice?: WizardChoice
+  previous?: string
+  plan: CatalogPlan
+  expires: number
+}
+
+function catalogDigest(file: string): string { return createHash('sha256').update(file).digest('hex') }
+
 export class WizardActions {
+  private pending?: PendingCatalog
   private readonly options: WizardActionOptions
+  async withReset(restore: (revision: number) => Promise<boolean>, revision: number): Promise<boolean> {
+    if (this.running) return false
+    this.running = true
+    try {
+      const done = await restore(revision)
+      if (done) { this.pending = undefined; this.lastCheck = undefined; this.failures.clear() }
+      return done
+    } finally { this.running = false }
+  }
+
   private running = false
+  private failures = new Set<string>()
+  private lastCheck?: { path: string; digest: string; counts: WizardTarget['lastCheck'] }
+  private now(): number { return this.options.now?.() ?? Date.now() }
   constructor(options: WizardActionOptions) { this.options = options }
   private home(): string { return dshHome(this.options.env ?? process.env) }
   private llm(): WizardLlm | undefined {
@@ -89,6 +133,60 @@ export class WizardActions {
       const value = resolveModeConfig(effectiveMode(merged['ops-ptc'], merged.global, false), 'ops-ptc').toolIndexFile
       return value === undefined ? {} : { configured: value }
     } catch (error) { return { error: text(error) } }
+  }
+  /** Read-only inventory for an operator draft. No model or settings writes. */
+  maintenanceTarget(): WizardTarget { return this.inventory([]) }
+  private inventory(pending: Candidate[]): WizardTarget {
+    const state = this.targetState()
+    if (state.error !== undefined) throw new Error(state.error)
+    const target = resolveCatalogTarget(state.configured ?? WIZARD_CATALOG_FILE, this.home())
+    if ('reason' in target) throw new Error(target.reason)
+    const result: WizardTarget = { file: target.relative, configured: state.configured !== undefined,
+      reservedIds: loadToolIndex().entries.map(entry => entry.id) }
+    // A failed check must never look like an empty catalog. Manual maintenance
+    // remains available on older hosts and for invalid documents.
+    try {
+      const merged = resolveMergedConfig(this.options.config?.())
+      const row = merged['ops-ptc']
+      if (!row.enabled || !resolveModeConfig(effectiveMode(row, merged.global, false), 'ops-ptc').dynamicTools) return result
+      const registry = this.registry()
+      if (!registry) return result
+      const raw = readExisting(target.absolute, this.home())
+      const entries = raw === undefined ? [] : parseToolIndex(JSON.parse(raw), 'existing catalog', 'user')
+      if (entries.some(entry => result.reservedIds.includes(entry.id))) return result
+      const known = new Set(entries.filter(entry => entry.kind === 'host').map(entry => entry.executor))
+      const excluded = new Set([...LOCK_ALWAYS_VISIBLE, ...LOCK_CORE_OFFICIAL_TOOLS])
+      const live = toolCatalog(registry).filter(tool => !excluded.has(tool.name))
+      const conditional = []
+      if (service(this.options.context, 'agentTeams') && service(this.options.context, 'subagents')) {
+        for (const action of ['create', 'list', 'get', 'update']) conditional.push({
+          name: 'team_task_' + action, description: action + ' tasks on the shared Team board (Team mode required)',
+        })
+      }
+      // MCP registers its resource tools with the first provider. The service alone is insufficient.
+      const definitions = new Map([...conditional, ...live].map(tool => [tool.name, tool]))
+      const available = enumerableHostTools([...definitions.values()]).map(tool => candidate(tool, definitions.get(tool.name)!))
+      const stamps = raw && JSON.parse(raw).opsToolRevisions
+      for (const tool of available) {
+        const stamp = stamps?.[tool.name]
+        if (!known.has(tool.name) || (typeof stamp === 'string' && stamp !== tool.fingerprint)) pending.push(tool)
+      }
+      const slots = MAX_ENTRIES - entries.length
+      const groups = nextBatch(pending, known, slots)
+      result.sources = groups.map(group => ({ source: group[0]!.source, inferred: group[0]!.inferred, count: group.length }))
+      result.collected = [...known]
+      result.notListed = result.collected.filter(name => !definitions.has(name))
+      if (raw && this.lastCheck?.path === target.absolute && this.lastCheck.digest === catalogDigest(raw)) {
+        result.lastCheck = this.lastCheck.counts
+      }
+      result.batchSize = groups.flat().length
+      result.updates = pending.filter(t => known.has(t.name)).length
+      result.capacity = { used: entries.length, limit: MAX_ENTRIES, available: slots,
+        overflow: Math.max(0, pending.length - result.updates - slots) }
+      result.pending = pending.map(tool => tool.name + ': ' + tool.description)
+      result.revision = createHash('sha256').update(JSON.stringify([target.relative, state.configured, raw, available])).digest('hex')
+    } catch { /* Incomplete registry or unreadable file: do not suggest a write. */ }
+    return result
   }
   /** The configured catalog path, when the row names one and parses. */
   target(): string | undefined { return this.targetState().configured }
@@ -174,7 +272,7 @@ export class WizardActions {
       ...(problem === undefined ? {} : { problem }) }
   }
   /**
-   * Ask one model for catalog entries and write the accepted ones.
+   * Generate a proposal and request a decision before changing an existing catalog.
    * @param choice - the route the operator picked.
    * @returns what was written, or why nothing was.
    */
@@ -182,6 +280,7 @@ export class WizardActions {
     // One run at a time: two cards, two tabs or a double click would otherwise race on
     // the same document, and the loser would silently overwrite the winner's catalog.
     if (this.running) return { status: 'failed', message: 'a catalog run is already in progress' }
+    this.pending = undefined
     this.running = true
     try { return await this.executeRun(choice) } finally { this.running = false }
   }
@@ -196,11 +295,15 @@ export class WizardActions {
     if (state.error !== undefined) {
       return { status: 'failed', message: 'the row configuration must be fixed before a catalog can be written: ' + state.error }
     }
-    // An unconfigured row still gets a catalog: the write goes to the default document
-    // and `remember` configures the row to read it, so one click leaves a working row
-    // instead of a file nobody loads.
+    // An unconfigured row uses the default path. Bind it only after a verified save.
     const resolved = resolveCatalogTarget(state.configured ?? WIZARD_CATALOG_FILE, home)
     if ('reason' in resolved) return { status: 'failed', message: resolved.reason }
+    let previous: string | undefined
+    try {
+      if (path.relative(resolved.absolute, path.join(home, MEMORY)) === '') throw new Error('the catalog cannot be the wizard memory file')
+      previous = readExisting(resolved.absolute, home)
+      if (previous !== undefined) parseToolIndex(JSON.parse(previous), 'existing catalog', 'user')
+    } catch (error) { return { status: 'failed', message: 'cannot use the existing catalog: ' + text(error) } }
     const llm = this.llm()
     if (llm === undefined) return { status: 'unavailable', message: 'the host model service is unavailable' }
     // The dropdown is a convenience, not the permission: check the route against the
@@ -211,9 +314,20 @@ export class WizardActions {
     }
     const registry = this.registry()
     if (registry === undefined) return { status: 'unavailable', message: 'the host tool registry is unavailable' }
-    const tools = enumerableHostTools(registry.definitions())
+    // A host without a catalog reader is unavailable; a reader that throws is a
+    // failed enumeration the operator must see as a failure, not as a missing service.
+    let definitions: WizardDefinitions
+    try { definitions = toolCatalog(registry) }
+    catch (error) {
+      if (isMissingToolReader(error)) return { status: 'unavailable', message: 'the host tool registry cannot list tools' }
+      return { status: 'failed', message: 'the host tool registry could not list its tools' }
+    }
+    const tools = enumerableHostTools(definitions)
     if (tools.length === 0) return { status: 'failed', message: 'this profile publishes no tool a catalog could describe' }
-    let answer = ''
+    // Do not spend quota on a legacy prompt that would silently omit host tools.
+    if (tools.length > 20) return { status: 'unavailable', answerProblem: 'batch',
+      message: 'Use Organize tools for more than 20 tools. No model request was sent.' }
+    let answer = '', capped = false
     try {
       const budget = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS
       const signal = AbortSignal.timeout(budget)
@@ -224,7 +338,9 @@ export class WizardActions {
         provider: choice.provider, model: choice.model,
         system: WIZARD_SYSTEM,
         messages: [{ role: 'user', content: [{ type: 'text', text: wizardUserMessage(tools) }] }],
-        maxTokens: 2000, signal,
+        // OpenCode Go requires a routing id on every call; DSH maps sessionId to
+        // its x-opencode-session header. Providers that do not use it ignore it.
+        maxTokens: 128_000, reasoningEffort: 'low', sessionId: randomUUID(), signal,
       })
       const pump = (async (): Promise<string | undefined> => {
         for await (const chunk of chunks) {
@@ -234,6 +350,7 @@ export class WizardActions {
             // truncated answer is caught by the parser, which says so), while tool-calls
             // means the model ignored the instruction and aborted/error carry a failure.
             const kind = chunk.reason?.kind
+            capped = kind === 'max-tokens'
             if (kind === 'tool-calls') return 'the model asked for tools instead of writing catalog entries'
             if (kind === 'aborted' || kind === 'error') return 'the model call ended as ' + kind
           }
@@ -246,44 +363,191 @@ export class WizardActions {
       if (ended !== undefined) return { status: 'failed', message: ended }
     } catch (error) { return { status: 'failed', message: 'the model call failed: ' + text(error) } }
     const parsed = parseWizardAnswer(answer, CATALOG_EXECUTORS)
-    if (!parsed.ok) return { status: 'failed', message: 'the answer was unusable: ' + parsed.reason }
-    // The user document is appended after the bundled one, and the reader refuses a
-    // duplicate id with the whole document: writing one would degrade the row to the
-    // bundled catalog on the next mount while this run reported success.
-    const bundled = new Set(loadToolIndex().entries.map(entry => entry.id))
-    const conflicts = parsed.tools.filter(entry => bundled.has(entry.id))
-    const toolsToWrite = parsed.tools.filter(entry => !bundled.has(entry.id))
-    const discarded = [...parsed.discarded,
-      ...conflicts.map(entry => ({ id: entry.id, reason: 'the bundled catalog already uses this id' }))]
-    if (toolsToWrite.length === 0) {
-      return { status: 'failed', message: 'every proposed entry was refused, so nothing was written', discarded }
+    if (!parsed.ok) {
+      const answerProblem = capped ? 'budget' : !answer.trim() ? 'empty' : 'format'
+      const message = capped ? 'Output token limit reached before a usable catalog arrived.'
+        : !answer.trim() ? 'The model returned no visible answer.' : 'The answer was unusable: ' + parsed.reason
+      return { status: 'failed', answerProblem, message }
     }
-    const document = catalogDocument(toolsToWrite)
-    let previous: string | undefined
-    try { previous = readCatalog(resolved.absolute) } catch (error) { return { status: 'failed', message: 'the existing catalog cannot be read: ' + text(error) } }
-    if (previous === document) {
-      return { status: 'unchanged', message: 'the catalog already matches this answer', file: resolved.relative,
-        kept: toolsToWrite.length, discarded }
+    const discarded = [...parsed.discarded]
+    let plan: CatalogPlan | undefined
+    try { plan = planCatalog(previous, parsed.tools, new Set(tools.map(item => item.name)), discarded) }
+    catch (error) { return { status: 'failed', message: 'cannot merge this catalog: ' + text(error), discarded } }
+    if (!plan) return { status: 'failed', message: 'every proposed entry was refused, so nothing was written', discarded }
+    const pending = { target: resolved, configured: state.configured, previous, choice, plan, expires: this.now() + 600_000 }
+    const { preview } = plan
+    if (previous !== undefined && (preview.added.length || preview.omitted.length || preview.changed.length)) {
+      this.pending = pending
+      return { status: 'preview', file: resolved.relative, message: 'review the proposed catalog changes', preview, discarded }
     }
+    return this.save(pending, 'merge')
+  }
+
+  /** Apply exactly the reviewed answer. A stale tab cannot overwrite a later run. */
+  async apply(decision: WizardDecision): Promise<WizardResult> {
+    const pending = this.pending
+    if (this.running || !pending || pending.plan.preview.id !== decision.id || pending.expires <= this.now()) {
+      return { status: 'failed', message: 'this preview is no longer current. Generate a new preview.' }
+    }
+    this.pending = undefined
+    if (decision.mode === 'cancel') return { status: 'cancelled', message: 'no changes were made' }
+    this.running = true
+    try { return await this.save(pending, decision.mode) } finally { this.running = false }
+  }
+
+  /** A single visible, explicitly submitted request. No agent or executable tools. */
+  async maintain(input: MaintenanceRequest, signal: AbortSignal): Promise<MaintenanceReport> {
+    const request = parseMaintenance(input)
+    if (this.pending && this.pending.expires <= this.now()) this.pending = undefined
+    if (this.running || this.pending) throw new Error('another catalog operation is in progress')
+    const pending: Candidate[] = []
+    const current = this.inventory(pending)
+    if (!current.pending || current.revision !== request.revision) throw new Error('Catalog changed. Reopen maintenance.')
+    if (request.retry?.some(name => !this.failures.has(name))) throw new Error('Only failed targets can be retried')
+    const target = resolveCatalogTarget(current.file, this.home())
+    if ('reason' in target) throw new Error(target.reason)
+    if (target.absolute === path.join(this.home(), MEMORY)) throw new Error('Invalid catalog location')
+    const previous = readExisting(target.absolute, this.home())
+    const entries = previous === undefined ? [] : parseToolIndex(JSON.parse(previous), 'existing catalog', 'user')
+    const used = new Set([...current.reservedIds, ...entries.map(entry => entry.id)])
+    const existing = new Map(entries.filter(item => item.kind === 'host').map(item => [item.executor, item]))
+    const eligible = pending.filter(tool => !request.retry || request.retry.includes(tool.name))
+    const slots = MAX_ENTRIES - entries.length
+    const batch = nextBatch(eligible, existing, slots).flat()
+    const report: MaintenanceReport = { success: [], failed: [], unverified: [], remaining: pending.length, saved: false }
+    let checkedDocument = previous
+    const hosts = new Set(batch.map(tool => tool.name))
+    const retry = new Set(request.retry)
+    const check = entries.filter(item => item.kind === 'host' && retry.has(item.executor) && !hosts.has(item.executor))
+    if (!batch.length && !check.length) {
+      if (!slots && eligible.length) throw new Error('Catalog is full. Free up space before adding tools.')
+      throw new Error('No pending tools')
+    }
+    // Configuring an unset row can dispose this context. Verify first on both
+    // save and retry, then ensure the catalog did not change during the probe.
+    const verify = async (document: string | undefined) => {
+      await verifyBindings(this.options.context, check, report)
+      if (readExisting(target.absolute, this.home()) !== document) throw new Error('Catalog changed after saving')
+    }
+    this.running = true
     try {
-      writeCatalogAtomic(resolved.absolute, document, home)
-      // Read back through the authoritative parser: the run is only successful when
-      // the document the `ops-ptc` row will load is the one that passed validation.
-      parseToolIndex(JSON.parse(readCatalog(resolved.absolute) ?? 'null'), 'wizard catalog', 'user')
+      if (batch.length) {
+        const llm = this.llm()
+        const { provider, model } = request.route
+        if (!llm || !(await this.offered()).models.some(m => m.provider === provider && m.model === model)) throw new Error('Model unavailable')
+        signal.throwIfAborted()
+        if (this.maintenanceTarget().revision !== request.revision) throw new Error('Inventory changed')
+        const budget = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+        const limit = this.deadline(budget)
+        const stop = AbortSignal.any([signal, AbortSignal.timeout(budget)])
+        const reply = await Promise.race([propose(llm, request, batch, stop), limit.promise]).finally(limit.cancel)
+        stop.throwIfAborted()
+        if (!reply || this.maintenanceTarget().revision !== request.revision) throw new Error('Catalog or tools changed')
+        const tools = batch.flatMap(({ name: dest }, index) => {
+          const labels = reply.get(index)
+          if (!labels) return []
+          const prior = existing.get(dest)
+          if (prior) return [{ id: prior.id, name: prior.name, description: labels.description, kind: 'host' as const, target: dest }]
+          let id = dest.toLowerCase()
+          if (used.has(id) || !/^[a-z]/u.test(id)) id = 'host.' + createHash('sha256').update(dest).digest('hex').slice(0, 24)
+          used.add(id)
+          return [{ id, ...labels, kind: 'host' as const, target: dest }]
+        })
+        const plan = planCatalog(previous, tools, hosts, [])
+        if (!plan || !tools.length || Buffer.byteLength(plan.merged) > MAX_FILE_BYTES) throw new Error('No valid proposal fits the catalog')
+        const doc = JSON.parse(plan.merged)
+        const accepted = new Map(tools.map(item => [item.target, item]))
+        const stamps = new Map(Object.entries(doc.opsToolRevisions ?? {}))
+        for (const tool of batch) if (accepted.has(tool.name)) stamps.set(tool.name, tool.fingerprint)
+        doc.opsToolRevisions = Object.fromEntries(stamps)
+        for (const item of doc.tools) {
+          const proposal = accepted.get(item.target)
+          if (proposal && item.id === proposal.id) item.description = proposal.description
+        }
+        plan.merged = JSON.stringify(doc, null, 2) + '\n'
+        if (Buffer.byteLength(plan.merged) > MAX_FILE_BYTES) throw new Error('Catalog too large')
+        parseToolIndex(doc, 'maintenance proposal', 'user')
+        const saved = await this.save({ target, configured: current.configured ? current.file : undefined, previous, plan, expires: 0 },
+          'merge', async actual => {
+            for (const name of hosts) {
+              const item = actual.find(entry => entry.kind === 'host' && entry.executor === name)
+              if (item && accepted.has(name)) { check.push(item); report.remaining-- }
+              else report.failed.push(name)
+            }
+            await verify(plan.merged)
+          })
+        if (saved.status !== 'written' && saved.status !== 'unchanged') throw new Error(saved.message)
+        report.saved = true
+        if (readExisting(target.absolute, this.home()) !== plan.merged) throw new Error('Catalog changed after saving')
+        checkedDocument = plan.merged
+      } else {
+        await verify(previous)
+        if (!current.configured) {
+          const problem = await this.configureRow()
+          if (problem) throw new Error(problem)
+          this.options.context.emit?.('dsh-ops/catalog-saved', catalogEventPath(target.absolute))
+        }
+      }
+      if (checkedDocument !== undefined) this.lastCheck = { path: target.absolute, digest: catalogDigest(checkedDocument), counts: {
+        success: report.success.length, failed: report.failed.length, unverified: report.unverified.length,
+      } }
     } catch (error) {
-      return { status: 'failed', message: 'the catalog was not written: ' + text(error) }
+      // A successful probe cannot certify a catalog the host failed to activate.
+      report.problem = [report.problem, text(error)].filter(Boolean).join('; ')
+      report.success = []
+      report.unverified = []
+      report.failed = [...hosts, ...retry].filter((name, i, list) => list.indexOf(name) === i)
+    } finally { this.running = false }
+    this.failures = new Set(report.failed)
+    return report
+  }
+
+  private async save(pending: PendingCatalog, mode: 'merge' | 'replace',
+    beforeConfigure?: (entries: ReturnType<typeof parseToolIndex>) => Promise<void>): Promise<WizardResult> {
+    const { previous, configured, choice, target, plan } = pending
+    const { absolute, relative: file } = target
+    const state = this.targetState(), home = this.home()
+    const current = resolveCatalogTarget(state.configured ?? WIZARD_CATALOG_FILE, home)
+    if (state.error || state.configured !== configured || 'reason' in current || current.absolute !== absolute) {
+      return { status: 'failed', message: 'the catalog path changed. Generate a new preview.' }
     }
-    // Both follow-up writes are reported, not swallowed: a catalog the row will never
-    // read, or a route that cannot be remembered, must not look like a clean success.
-    const problems = [this.writeMemory(choice), await this.configureRow().then(error => error).catch((error: unknown) => text(error))]
-      .filter((problem): problem is string => problem !== undefined)
-    const written = 'wrote ' + toolsToWrite.length + ' entr' + (toolsToWrite.length === 1 ? 'y' : 'ies') + ' to ' + resolved.relative
-    // A document the row will not read is not a success. The file is on disk and the
-    // result still says where, but the status is the failure the operator has to fix.
-    return problems.length === 0
-      ? { status: 'written', message: written, file: resolved.relative, kept: toolsToWrite.length, discarded }
-      : { status: 'failed', message: written + ', but ' + problems.join('; '),
-        file: resolved.relative, kept: toolsToWrite.length, discarded }
+    const document = mode === 'replace' ? plan.replacement : plan.merged
+    const changed = previous !== document
+    let backup: string | undefined
+    let kept: number
+    try {
+      if (readExisting(absolute, home) !== previous) throw new Error('the catalog changed. Generate a new preview.')
+      if (changed) {
+        if ((mode === 'replace' || !choice) && previous !== undefined) {
+          const suffix = '.bak-wizard-' + plan.preview.id
+          writeCatalogAtomic(absolute + suffix, previous, home, { previous: undefined })
+          if (readExisting(absolute + suffix, home) !== previous) throw new Error('the backup could not be verified')
+          backup = file + suffix
+        }
+        writeCatalogAtomic(absolute, document, home, { previous })
+      }
+      const actual = readExisting(absolute, home)
+      if (actual !== document) throw new Error('the saved catalog does not match the preview')
+      const entries = parseToolIndex(JSON.parse(actual), 'wizard catalog', 'user')
+      kept = entries.length
+      if (beforeConfigure) await beforeConfigure(entries)
+    } catch (error) {
+      return { status: 'failed', message: 'catalog save or verification failed: ' + text(error), file, ...(backup ? { backup } : {}) }
+    }
+    // An identical retry must still repair a previous failed settings update or refresh.
+    const last = choice === undefined ? undefined : this.remembered()
+    const memoryError = choice === undefined || (last?.provider === choice.provider && last.model === choice.model)
+      ? undefined : this.writeMemory(choice)
+    const configError = await this.configureRow().catch((error: unknown) => text(error))
+    const problems = [memoryError, configError].filter((value): value is string => value !== undefined)
+    if (!configError) {
+      try { this.options.context.emit?.('dsh-ops/catalog-saved', catalogEventPath(absolute)) }
+      catch (error) { problems.push('the active directory could not be refreshed: ' + text(error)) }
+    }
+    const message = (changed ? 'wrote ' : 'kept ') + kept + ' entries in ' + file
+    const details = { file, kept, discarded: plan.discarded, ...(backup ? { backup } : {}) }
+    return problems.length ? { status: 'failed', message: message + ', but ' + problems.join('; '), ...details }
+      : { status: changed ? 'written' : 'unchanged', message, ...details }
   }
   /**
    * Remember one route without calling it.

@@ -12,6 +12,9 @@
  *     silently skips a suite still exits 0, so "green" and "answered" are different
  *     claims. This script knows which suites are *allowed* to skip on this platform,
  *     names any other one, and fails on it.
+ *   · **The alpha.3 dialect is in the release gate.** Both 0.2.3 compatibility
+ *     suites execute on every platform and must pass; neither can be silently
+ *     excluded after this host line entered the supported range.
  *   · **The number in the docs matches the number on the host.** The manifest check
  *     count and the skip set are printed, and both are asserted, so a stale document or
  *     a newly-guarded suite is a failure here rather than a quiet drift.
@@ -86,6 +89,9 @@ const ALLOWED_SKIPS = TARGET === 'win32-x64'
  */
 const EXTERNAL_SUITE_DEPS = ['tui-host', 'tui-native']
 
+// Both supported DSH host dialects must execute in the release gate.
+const REQUIRED_COMPAT_SUITES = ['alpha3-tools-compat', 'alpha3-publication-compat']
+
 /** The manifest check count the docs promise. */
 /**
  * A floor, not the current size. `validate-manifest.mjs` gains checks as the manifest grows, and a
@@ -101,8 +107,11 @@ const MANIFEST_CHECK_FLOOR = 59
  * assertion meaningful (a suite whose file is still on disk but which stops being collected is a
  * failure) without pinning a number that every new suite invalidates.
  */
-const EXPECTED_SUITES = readdirSync(new URL('../test/', import.meta.url))
-  .filter((name) => name.endsWith('.test.mjs')).length
+const DISCOVERED_FILES = readdirSync(new URL('../test/', import.meta.url))
+  .filter((name) => name.endsWith('.test.mjs'))
+const EXPECTED_SUITES = DISCOVERED_FILES.length
+const missingRequiredCompatSuites = REQUIRED_COMPAT_SUITES
+  .filter((name) => !DISCOVERED_FILES.includes(`${name}.test.mjs`))
 
 const steps = []
 /** Steps that exited non-zero; only populated under `--keep-going`. */
@@ -148,10 +157,7 @@ async function run(title, command, args, { env = {}, optional = false, cwd = PAC
  * has to be readable — "the runner did not finish" would hide which suite broke.
  */
 function parseSummary(output) {
-  // Parse the *runner's* line, not the suites' own: the runner names the suite file it skipped, in
-  // both the green form and the `DSH_OPS_REQUIRE_RUNTIME=1` form, while a suite's own message is a
-  // human label ("dsh-ops TUI host: skipped …") that does not identify the suite for the checks
-  // below.
+  // Parse the runner's skip lines; suite-local skip messages carry a different label.
   const skipped = [...new Set([...output.matchAll(/^--- (\S+) skipped(?: while DSH_OPS_REQUIRE_RUNTIME=1)?/gm)]
     .map(match => match[1].replace(/\.test\.mjs$/, '')))]
   const green = /dsh-ops test: (\d+) suite\(s\) passed(?:, (\d+) skipped)?/.exec(output)
@@ -160,7 +166,8 @@ function parseSummary(output) {
   }
   const red = /dsh-ops test: (\d+) of (\d+) suite\(s\) failed/.exec(output)
   if (red !== null) {
-    return { passed: Number(red[2]) - Number(red[1]), failed: Number(red[1]), skippedCount: skipped.length, skipped, reported: true }
+    // Skips are not passes, so they come off the suite total.
+    return { passed: Number(red[2]) - Number(red[1]) - skipped.length, failed: Number(red[1]), skippedCount: skipped.length, skipped, reported: true }
   }
   return { passed: null, failed: null, skippedCount: null, skipped, reported: false }
 }
@@ -233,9 +240,14 @@ async function main() {
   // Keep the external-checkout suites as skips: `DSH_OPS_REQUIRE_RUNTIME=1` would otherwise
   // count them as failures and make this gate permanently red on a machine without that checkout.
   env.DSH_OPS_ALLOW_SKIPS = [...EXTERNAL_SUITE_DEPS, ...ALLOWED_SKIPS].join(',')
+  // Release validation executes every supported suite.
   // Plugin and manifest were already built/validated above; do not repeat npm verify's prelude.
   const verify = await run('full suite verification', 'node', ['test/run.mjs'], { env })
   const summary = parseSummary(verify.output)
+  // Reject a passing summary if the runner omitted a required compatibility suite.
+  const executedCompatSuites = REQUIRED_COMPAT_SUITES.filter(name =>
+    verify.output.includes(`\n=== ${name}.test.mjs (`))
+  const missingExecutedCompatSuites = REQUIRED_COMPAT_SUITES.filter(name => !executedCompatSuites.includes(name))
 
   await run('staged runtime closure', 'node', ['bin/native-runtime.mjs', 'check', '--platform', TARGET])
 
@@ -258,17 +270,22 @@ async function main() {
   // The assertions. Failures here are the point of the script, not a detail of it.
   if (!(typeof manifestChecks === 'number' && manifestChecks >= MANIFEST_CHECK_FLOOR)) failures.push(`manifest checks: expected at least ${MANIFEST_CHECK_FLOOR}, got ${manifestChecks ?? 'none reported'}`)
   if (!summary.reported) failures.push('no suite summary line; the runner did not finish')
+  if (missingRequiredCompatSuites.length > 0) failures.push(`required compatibility suite file(s) missing: ${missingRequiredCompatSuites.join(', ')}`)
+  if (missingExecutedCompatSuites.length > 0) failures.push(`required compatibility suite(s) not executed: ${missingExecutedCompatSuites.join(', ')}`)
   if (summary.failed > 0) failures.push(`the runner reported ${summary.failed} failing suite(s); see its output above for the check names`)
   // A suite that stopped being collected, or a file that stopped being discovered, still exits 0.
   const discovered = summary.reported ? summary.passed + summary.skippedCount : null
   if (discovered !== null && summary.failed === 0 && discovered !== EXPECTED_SUITES) failures.push(`the runner discovered ${discovered} suite(s); ${EXPECTED_SUITES} test file(s) are on disk (a suite that stops being collected still exits 0)`)
   if (verify.code !== 0 && stepFailures.length === 0) failures.push(`the verification step exited ${verify.code}`)
-  const unexpected = summary.skipped.filter(name => !ALLOWED_SKIPS.includes(name) && !EXTERNAL_SUITE_DEPS.includes(name))
+  const unexpected = summary.skipped.filter(name => !ALLOWED_SKIPS.includes(name)
+    && !EXTERNAL_SUITE_DEPS.includes(name))
   if (unexpected.length > 0) failures.push(`suites skipped that must not skip on ${TARGET}: ${unexpected.join(', ')} (a skip is not a pass)`)
   if (summary.reported && summary.skippedCount !== summary.skipped.length) failures.push(`the runner counted ${summary.skippedCount} skip(s) but ${summary.skipped.length} were named`)
 
   const result = {
     host: HOST,
+    requiredCompatSuites: REQUIRED_COMPAT_SUITES,
+    executedCompatSuites,
     target: TARGET,
     manifestChecks,
     suitesPassed: summary.passed,

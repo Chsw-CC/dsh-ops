@@ -113,7 +113,7 @@ Direct `git+https` installation and unbuilt source checkouts lack the complete r
 
 #### Update
 
-The 0.5 series supports DSH **0.2.2-rc.1 and later 0.2.2 releases**, and is adapted to **0.2.3-alpha.2** (not alpha.1 or the eventual 0.2.3 release). This includes Cordis 4.2 root access and the PTC scoped-REPL output syntax. See
+dsh-ops 0.5.11 declares DSH `>=0.2.3-0 <0.3.0-0 || >=0.3.0-0 <0.3.1-0 || >=0.4.0-alpha.1 <0.5.0-0`: versions and prereleases from `0.2.3-0` through `0.3.0` (excluding 0.3.1 and later), plus every `0.4.x` prerelease from `0.4.0-alpha.1` and the stable release (excluding 0.5.0 and later). A range assertion is not runtime validation of every version; see the bilingual host-integration notes for the 0.4 tool-registry contracts, Cordis service-key boundary and real-host install checks. See
 [host versions and display metadata](docs/usage.md#host-compatibility-and-display-metadata)
 for component icon exports, profile refresh and config/schema checks.
 

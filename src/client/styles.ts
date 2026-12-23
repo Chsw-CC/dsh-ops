@@ -5,8 +5,22 @@
  * instead of silently painting a colour that belongs to no theme. The page around
  * these elements is the Host's, so the 32px rhythm between detail sections and the
  * section title metrics come from it, not from here.
+ *
+ * This module is never imported by the bundle at runtime: the build reads the
+ * compiled text and publishes it as the module's `meta().stylesheets`, so the
+ * Host's renderer owns installation and removal.
  */
 export const SETTINGS_CSS = `
+.ops-reminder { margin:auto; width:min(400px,90vw); padding:22px; border:1px solid var(--dsw-alias-border-l3); border-radius:var(--dsw-radius-md); background:var(--dsw-alias-bg-layer-3); color:var(--dsw-alias-label-primary); font:inherit; font-size:14px; line-height:1.6; white-space:normal; text-align:start; }
+.ops-reminder::backdrop { background:color-mix(in srgb, black 35%, transparent); }
+.ops-settings[aria-busy] { display:grid; gap:12px; min-width:0; overflow-wrap:anywhere; }
+.ops-settings[aria-busy] :is(textarea,select) { width:100%; box-sizing:border-box; min-width:0; font:inherit; color:inherit; background:var(--dsw-alias-bg-layer-3); padding:8px; border:1px solid var(--dsw-alias-border-l3); border-radius:var(--dsw-radius-md); }
+.ops-settings[aria-busy] select.ops-input { height:auto; min-height:38px; padding:6px 10px; line-height:1.5; }
+:is(.ops-reminder,.ops-settings[aria-busy]) button.ops-primary { background:var(--dsw-alias-button-primary-fill); color:var(--dsw-alias-label-primary-foreground); -webkit-text-fill-color:currentColor; font-weight:500; }
+:is(.ops-reminder,.ops-settings[aria-busy]) button.ops-primary:disabled { opacity:.7; }
+.ops-reminder strong { font-size:17px; }
+.ops-reminder p { margin:12px 0; }
+.ops-reminder footer { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; margin-top:18px; }
 .ops-settings { display:flex; flex-direction:column; gap:12px; min-width:0; color:var(--dsw-alias-label-primary); font:inherit; }
 .ops-settings p { margin:0; line-height:1.55; overflow-wrap:anywhere; }
 .ops-group { display:flex; flex-direction:column; min-width:0; }
@@ -65,6 +79,9 @@ export const SETTINGS_CSS = `
 .ops-small:disabled { opacity:.4; cursor:not-allowed; }
 .ops-reset { border:none; background:none; padding:0; font:inherit; font-size:12px; line-height:1.5; color:var(--dsw-alias-label-secondary); cursor:pointer; }
 .ops-reset:disabled { opacity:.4; cursor:default; }
+.ops-restore-area { border-top:1px solid var(--dsw-alias-border-l3); padding-top:12px; }
+.ops-restore-prompt { margin-top:8px; }
+.ops-restore-confirm { color:var(--dsw-alias-label-negative, #c64b40); border-color:currentColor; }
 .ops-status-lead { margin:0 0 12px; color:var(--dsw-alias-label-secondary); font-size:13px; line-height:1.6; }
 .ops-status-note { margin:12px 0 0; color:var(--dsw-alias-label-tertiary); font-size:12px; line-height:1.6; }
 .ops-row-action { margin-left:10px; }
@@ -77,6 +94,11 @@ export const SETTINGS_CSS = `
 .ops-detail-title { margin:0; flex:none; font-size:13px; font-weight:600; line-height:20px; color:var(--dsw-alias-label-primary); }
 .ops-detail-metric { font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
 .ops-detail-action { margin-left:auto; flex:none; }
+.ops-detail-action[aria-busy=true] { cursor:wait; }
+.ops-catalog-review { min-width:0; overflow-wrap:anywhere; font-size:12px; line-height:1.6; }
+.ops-catalog-review summary { padding:4px 0; cursor:pointer; font-weight:600; }
+.ops-catalog-review ul { margin:0 0 6px; padding-inline-start:20px; max-height:200px; overflow:auto; }
+.ops-catalog-review li { margin:3px 0; }
 .ops-status-card { display:flex; flex-direction:column; gap:10px; padding:14px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-lg); min-width:0; }
 /* The facts sit on their own surface, the way the PowerShell plugin's card nests its
    estimate block: the card is the object, the shaded body is what it reports. */

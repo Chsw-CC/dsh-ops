@@ -14,13 +14,14 @@ import { hostBashDefinition } from '../lib/shells/host-tool.js'
 import { assert, test, report, withTempDir, waitFor } from './lib/harness.mjs'
 import { bootDiscoveryHost, mintDiscoveryAgent, discoveryNextStep } from './lib/discovery.mjs'
 import { shutdown, registryNames } from './lib/host.mjs'
+import { definitionsOf, schemaNamesOf } from './lib/tools-service.mjs'
 import { legacyComponent } from './lib/legacy-component.mjs'
 const file = legacyComponent(fileModule)
 
 const READ = publicToolName('read_files'), DISCOVER = publicToolName('discover_tools')
 const DIRECTORY = 'Find on-demand tools with '
 async function assembled(ctx, agent) { const captured = await prepareStep(ctx, agent); try { return captured.assembly } finally { captured.dispose() } }
-async function admitted(ctx, agent) { const captured = await prepareStep(ctx, agent); try { return ctx.tools.schemas(agent, captured.toolSet).map(tool => tool.name).sort() } finally { captured.dispose() } }
+async function admitted(ctx, agent) { const captured = await prepareStep(ctx, agent); try { return schemaNamesOf(ctx.tools, agent, captured.toolSet).sort() } finally { captured.dispose() } }
 async function callTool(ctx, name, args, signal, agent) { const result = await executeCall(ctx, { name, arguments: args, signal, agent }); return { ...result, value: result.value?.data ?? result.value, text: result.content?.filter(block => block.type === 'text').map(block => block.text).join('\n') ?? '' } }
 async function assertDeferredDirectory(ctx, agent, assembly, eligible) {
   const callable = new Set(assembly.tools.map(tool => tool.name))
@@ -60,7 +61,7 @@ await test('the resident file row publishes one bounded reader even with the dis
   try {
     const agent = await mintDiscoveryAgent(ctx, 'resident-disabled', dir)
     assert.deepEqual(await admitted(ctx, agent), [READ])
-    assert.deepEqual(ctx.get('tools').definitions().map(tool => tool.name), [READ], 'the legacy file row keeps only its one global resident definition')
+    assert.deepEqual(definitionsOf(ctx.get('tools')).map(tool => tool.name), [READ], 'the legacy file row keeps only its one global resident definition')
     fs.writeFileSync(path.join(dir, 'read.txt'), 'bounded reader')
     fs.writeFileSync(path.join(dir, 'second.txt'), 'second file')
     const read = await callTool(ctx, READ, { files: [{ path: 'read.txt' }, { path: 'second.txt' }] }, undefined, agent)
@@ -86,7 +87,9 @@ await test('gate the approved file/discovery budget and separately retain full s
     assert.ok(shell.parameters.properties.run_in_background)
     const withShell = measure([...assembly.tools, shell])
     console.log('  cl100k_base/js-tiktoken1.0.21 compact host-schema JSON:', JSON.stringify({ core, fullFileCatalogue: full, hostBash: measure([shell]), corePlusBash: withShell }))
-    assert.equal(core.tokens, 261, JSON.stringify(core))
+    // The shared read_files contract includes the optional PTC joined projection.
+    assert.deepEqual(core, { tokens: 289, bytes: 1302 })
+    assert.ok(core.tokens <= 400, JSON.stringify(core))
     assert.ok(full.tokens > 400 && full.tokens > core.tokens, 'retain honest full-surface measurement')
     assert.ok(withShell.tokens > 400, 'the complete startup surface remains separately reported')
     const assessed = startupAssessment([...assembly.tools, shell], 'win32')
@@ -120,7 +123,9 @@ await test('the assembled directory excludes disallowed, unavailable and read-on
       assert.equal((await admitted(ctx, agent)).includes(publicToolName('stat')), false, 'selection waits for the next model step')
     }
     reader.session.mode = 'unavailable'
-    await ctx.serial('session/event', reader.session, { type: 'sandbox/mode' })
+    // A SessionEvent must be appended through the log so the host can stamp it;
+    // the sanitized `ctx.serial` shape has no seq and fails the 0.3 session data.
+    reader.session.append('sandbox/mode', { mode: 'unavailable' })
     const unavailable = await assembled(ctx, reader)
     await assertDeferredDirectory(ctx, reader, unavailable, [])
     assert.equal(unavailable.tools.some(tool => tool.name === DISCOVER), false)

@@ -1,4 +1,7 @@
 /**
+ * DSH 0.2.3-alpha.3 is within the supported 0.2.3 host line. This suite
+ * exercises its registered/callable contract and must remain in the release gate.
+ *
  * Regression suite for DSH 0.2.3-alpha.3 dual compatibility across the DSH adapter,
  * presentation probe, surface/providers, result admission, diagnostics, session shells,
  * job-wait guidance, and result storage.
@@ -16,6 +19,7 @@ import {
   isAlpha3Tools,
   isPtcScopeSync,
   registerConditional,
+  toolConditionalDefinitions,
   toolDefinitions,
   toolExecutable,
   toolLookup,
@@ -42,7 +46,7 @@ const tool = (name, extra = {}) => ({
   ...extra,
 })
 
-function alpha3MockTools({ ptc = false, onQueryDuringInclude } = {}) {
+function alpha3MockTools({ ptc = false, onQueryDuringInclude, modern = false } = {}) {
   const registeredDefs = new Map()
   const rootDefs = new Map()
   const included = []
@@ -70,6 +74,7 @@ function alpha3MockTools({ ptc = false, onQueryDuringInclude } = {}) {
 
   const tools = {
     selectRoot: () => root,
+    ...(modern ? { setHosts: () => () => {} } : {}),
     get(name, scope) {
       return ptc ? (name === 'run_code' ? runCodeDef : undefined) : tools.registered(name, scope)
     },
@@ -154,6 +159,10 @@ await test('tools-compat distinguishes alpha.3 vs legacy APIs and checks PTC roo
   const opsDef = tool(opsName)
   const scope = { id: 'agent' }
   assert.equal(isAlpha3Tools(ptcTools), true)
+  assert.equal('setHosts' in ptcTools, false, 'alpha.3 exposes no later setHosts identity API')
+  const modernTools = alpha3MockTools({ modern: true })
+  assert.equal(isAlpha3Tools(modernTools), true)
+  assert.equal('setHosts' in modernTools, true, '0.3 exposes setHosts to distinguish registered identity')
   assert.equal(isPtcScopeSync(ptcTools, scope), true)
   assert.equal(isPtcScopeSync(alpha3MockTools({ ptc: false }), scope), false)
   assert.equal(ptcTools.get(opsName, scope), undefined, 'PTC get() intentionally omits ops_*')
@@ -161,10 +170,12 @@ await test('tools-compat distinguishes alpha.3 vs legacy APIs and checks PTC roo
   // whenSync relies on isPtcScopeSync without re-entering registered/getAll -> no inclusion cycle.
   let active = true
   const undo = registerConditional(ptcTools, opsDef, {
-    whenSync: s => active && isPtcScopeSync(ptcTools, s) === true,
+    whenSync: s => active && s === scope && isPtcScopeSync(ptcTools, s) === true,
   })
   assert.equal(toolLookup(ptcTools, opsName, scope), opsDef)
   assert.equal(toolDefinitions(ptcTools, scope).some(d => d.name === opsName), true)
+  assert.equal(ptcTools.registered(opsName), opsDef, 'the unscoped legacy view remains enumerable')
+  assert.equal(ptcTools.registered(opsName, { id: 'sibling' }), undefined, 'a sibling scope cannot see the conditional binding')
 
   const snap = buildToolStepSnapshot(ptcTools, scope)
   assert.ok(snap && snap.declares(ptcTools.runCodeDef))
@@ -175,8 +186,42 @@ await test('tools-compat distinguishes alpha.3 vs legacy APIs and checks PTC roo
 
   active = false
   assert.equal(toolLookup(ptcTools, opsName, scope), undefined)
+  assert.equal(ptcTools.registered(opsName), opsDef, 'unscoped names remain enumerable while the binding is unselected')
+  assert.equal(toolConditionalDefinitions(ptcTools, scope).includes(opsDef), false)
   assert.equal(executionToolStep({ toolStep: snap }), snap)
   undo()
+})
+
+await test('0.3 registered-but-unadmitted definitions remain separate from alpha.3 admission', () => {
+  const tools = alpha3MockTools({ modern: true })
+  const def = tool(publicToolName('read_files'))
+  const scope = { id: 'modern-agent' }
+  let active = false
+  const unregister = registerConditional(tools, def, { whenSync: current => current === scope && active })
+
+  // The 0.3 registry keeps identity readable while excluding the definition from
+  // the scope's admitted list until selection becomes active.
+  assert.equal(tools.registered(def.name, scope), def)
+  assert.equal(toolLookup(tools, def.name, scope), def)
+  assert.equal(toolDefinitions(tools, scope).some(item => item.name === def.name), true)
+  assert.equal(toolExecutable(tools, def.name, scope), undefined)
+  assert.equal(tools.getAll(scope).some(item => item.name === def.name), false)
+
+  active = true
+  const admitted = buildToolStepSnapshot(tools, scope)
+  assert.ok(admitted?.declares(def))
+  assert.equal(toolExecutable(tools, def.name, scope, admitted), def)
+  assert.equal(toolExecutable(tools, def.name, scope), def)
+
+  active = false
+  assert.equal(toolLookup(tools, def.name, scope), def)
+  assert.equal(toolExecutable(tools, def.name, scope), undefined)
+  // A ToolStep is an admission snapshot for the in-flight turn; revocation does
+  // not silently rewrite the host's already captured step.
+  assert.equal(toolExecutable(tools, def.name, scope, admitted), def)
+  unregister()
+  assert.equal(toolLookup(tools, def.name, scope), undefined)
+  assert.equal(toolDefinitions(tools, scope).some(item => item.name === def.name), false)
 })
 
 await test('presentation probes inject alpha.3 toolStep so PtcToolRegistry renders tools:ptc-only', async () => {
@@ -230,18 +275,38 @@ await test('surface, providers, diagnostics, result-admission, and job-wait work
   // result-admission checks matching toolStep + PtcToolRegistry probe
   const admission = acquireResultAdmission(ctx)
   const step = buildToolStepSnapshot(ptcTools, agent)
-  const token = Symbol('run_code')
-  const resultName = publicToolName('result')
-  const parentExec = { name: 'run_code', agent, toolStep: step, token, rootCallId: 'rc-1', signal: new AbortController().signal }
-  let seenAuth
-  await ctx.waterfall('tools/execute', parentExec, async () => {
-    seenAuth = await admission.authorize({ name: resultName, parent: token, agent, toolStep: step, rootCallId: 'rc-1', signal: new AbortController().signal })
-    return { isError: false, value: {} }
-  })
-  assert.equal(typeof seenAuth, 'function')
-  assert.equal(seenAuth(), false, 'authorization ends once run_code completes')
-  const authFn = await admission.authorize({ name: resultName, parent: Symbol('other'), agent, toolStep: step, rootCallId: 'rc-1', signal: new AbortController().signal })
-  assert.equal(authFn, undefined)
+  for (const legacy of [true, false]) {
+    const identity = token => legacy ? token : { token, host: undefined }
+    const token = Symbol('run_code')
+    const shared = { agent, rootCallId: 'rc-1', [legacy ? 'toolSet' : 'toolStep']: step }
+    const outer = new AbortController()
+    const parentExec = { ...shared, name: 'run_code', token, signal: outer.signal }
+    const child = { ...shared, name: publicToolName('result'), parent: identity(token), signal: new AbortController().signal }
+    let grant
+    await ctx.waterfall('tools/execute', parentExec, async () => {
+      grant = await admission.authorize(child)
+      assert.equal(grant(), true)
+      for (const mismatch of [
+        { parent: undefined }, { parent: { host: undefined } }, { parent: identity(Symbol('run_code')) },
+        { agent: {} }, { [legacy ? 'toolSet' : 'toolStep']: {} }, { rootCallId: 'other' },
+        { signal: AbortSignal.abort() },
+      ]) assert.equal(await admission.authorize({ ...child, ...mismatch }), undefined)
+      return { isError: false, value: {} }
+    })
+    assert.equal(grant(), false, 'authorization ends once run_code completes')
+    assert.equal(await admission.authorize(child), undefined)
+
+    const nextToken = Symbol('run_code')
+    await ctx.waterfall('tools/execute', { ...parentExec, token: nextToken }, async () => {
+      const nested = { ...child, parent: identity(nextToken) }
+      const current = await admission.authorize(nested)
+      assert.equal(current(), true)
+      outer.abort()
+      assert.equal(current(), false)
+      assert.equal(await admission.authorize(nested), undefined)
+      return { isError: false, value: {} }
+    })
+  }
   admission.dispose()
 
   // diagnostics works without tools.resolve() or tools.definitions(), single-line RUNTIME_UNAVAILABLE

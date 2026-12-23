@@ -26,8 +26,10 @@ import * as Discovery from '../lib/components/discovery/index.js'
 import { BASH_TOOL, modeSectionName, publicToolName } from '../lib/policy.js'
 import { MODE_PLANS, residentTools } from '../lib/modes/plan.js'
 import { replacementTargets } from '../lib/modes/apply.js'
+import { publishesBash } from '../lib/presets/builtin.js'
 import { mountReplacements } from '../lib/publication/replacements.js'
 import { WORKER } from './lib/boundary.mjs'
+import { countDefinitionReads, definitionNamesOf } from './lib/tools-service.mjs'
 import { bootHost, shutdown, scopedToolNames } from './lib/host.mjs'
 import { assert, test, report, skipSuite, wait, waitFor, withTempDir } from './lib/harness.mjs'
 
@@ -50,7 +52,7 @@ async function boot() {
   await ctx.plugin(Sandbox, {})
   // The native file row's injection prerequisites; a missing service would leave
   // it mounted but never activated, which looks exactly like a gating bug.
-  ctx.provide('sandboxPolicy', { resolve: ({ session }) => ({ mode: session.mode, workspaceRoot: session.header.cwd, sessionId: session.id }) })
+  ctx.provide('sandboxPolicy', { resolve: ({ session } = {}) => ({ mode: session?.mode ?? 'danger-full-access', workspaceRoot: session?.header?.cwd ?? process.cwd(), sessionId: session?.id }) })
   const presets = new Map()
   ctx.provide('agentPresets', { composedPreset: scoped => presets.get(scopeParentOf(scopeOf(scoped))) })
   // The host's live-agent roster: reconcile passes relist it after a preset change.
@@ -68,7 +70,7 @@ async function boot() {
     const presetScope = await scopedContext(ctx, { preset: `${id}-preset` })
     presets.set(scopeOf(presetScope), preset)
     for (const name of OFFICIAL) presetScope.tools.register(tool(name))
-    const agent = { id, session: { id, mode: 'danger-full-access', header: { cwd } } }
+    const agent = { id, session: { id, mode: 'danger-full-access', header: { cwd }, append() {}, read() { return [] } } }
     agent.ctx = await scopedContext(presetScope, agent, scopeOf(presetScope))
     if (presentation) await agent.ctx.plugin({ inject: ['tools', 'systemPrompt'], apply(inner) { selectExecutor(inner, presentation) } })
     live.push(agent)
@@ -100,7 +102,8 @@ await test('replacement targets map each mode to the tools it hides, platform by
   const ptcWin = replacementTargets('ptc', 'win32', true)
   assert.deepEqual([...ptcWin.keys()].sort(), ['glob', 'grep', 'pwsh', 'pwsh_persistent', 'read'].sort())
   assert.equal(ptcWin.get('pwsh'), BASH_TOOL)
-  assert.deepEqual([...replacementTargets('ops-ptc', 'win32', true).keys()].sort(), ['glob', 'grep', 'read'].sort(), 'ops-ptc publishes no Bash')
+  assert.deepEqual([...replacementTargets('ops-ptc', 'win32', true).keys()].sort(), ['glob', 'grep', 'read'].sort(), 'ops-ptc has no replacement controller under typed discovery')
+  assert.equal(replacementTargets('ops-ptc', 'win32', false).has('pwsh'), false, 'ops-ptc never maps PowerShell to a replacement')
   for (const mode of ['ptc', 'ops-ptc']) assert.deepEqual([...replacementTargets(mode, 'linux', true).keys()].sort(), ['glob', 'grep', 'read'].sort(), mode)
   assert.deepEqual(residentTools('standard'), RESIDENT)
   assert.deepEqual(residentTools('cordis'), RESIDENT)
@@ -108,12 +111,21 @@ await test('replacement targets map each mode to the tools it hides, platform by
   assert.deepEqual(residentTools('ptc'), [])
   assert.equal(MODE_PLANS.minimal.section, null)
   assert.equal(MODE_PLANS.ptc.section, 'ptc')
-  // OPS PTC is the compact directory plan: no Bash, no native residents and no
-  // discovery population; the JSON directory is its first-round surface.
+  // OPS PTC is the compact directory plan: Bash and the JSON directory are in
+  // its first-round surface, with no native file residents or dynamic population.
   assert.equal(MODE_IDS.includes('ops-ptc'), true)
   assert.equal(MODE_PRESET['ops-ptc'], 'ops-ptc')
   assert.deepEqual(residentTools('ops-ptc'), [])
-  assert.deepEqual(MODE_PLANS['ops-ptc'], { ...MODE_PLANS.ptc, shell: false, typedDiscovery: true, section: 'ops-ptc' })
+  assert.deepEqual(MODE_PLANS['ops-ptc'], { ...MODE_PLANS.ptc, shell: true, typedDiscovery: true, section: 'ops-ptc' })
+  assert.equal(publishesBash('ops-ptc', true, true, 'linux'), true, 'POSIX OPS PTC opts into system Bash')
+  assert.equal(publishesBash('ops-ptc', true, true, 'win32'), true, 'Windows OPS PTC keeps its Niubash lane')
+  assert.equal(publishesBash('ops-ptc', true, false, 'win32'), false, 'bash:false disables Windows OPS PTC Bash too')
+  assert.equal(publishesBash('standard', true, true, 'win32'), true, 'Windows retains built-in Bash publication')
+  assert.equal(publishesBash('ops-ptc', true, false, 'linux'), false, 'bash:false disables OPS PTC Bash')
+  assert.equal(publishesBash('standard', true, true, 'linux'), false, 'Standard retains POSIX behavior')
+  assert.equal(publishesBash('minimal', true, true, 'linux'), false, 'Minimal retains POSIX behavior')
+  assert.equal(publishesBash('ptc', true, true, 'linux'), false, 'PTC retains POSIX behavior')
+  assert.equal(publishesBash('ops-ptc', false, true, 'linux'), false, 'disabled rows publish no Bash')
   assert.equal(MODE_PLANS['ops-ptc'].section, 'ops-ptc')
 })
 
@@ -187,32 +199,33 @@ await test('creating a session does not re-plan every live session', () => withT
   try {
     await mounted
     const tools = ctx.get('tools')
-    const original = tools.definitions.bind(tools)
-    let views = 0
-    tools.definitions = (...args) => { views += 1; return original(...args) }
+    // The per-Agent view the replacement controller plans from. 0.2 answered it with
+    // `definitions()`; 0.3 split the same read into `registrations.getAll()`, which
+    // is what the shared counter follows on either dialect.
+    const views = countDefinitionReads(tools)
     let baseline
     // Twelve sessions first, so what is measured is the thirteenth.
     for (let index = 0; index < 12; index++) {
       const agent = await prepare()
       live.push(agent)
-      views = 0
+      views.reset()
       await ctx.serial('agent/created', { agent, source: 'startup' })
-      baseline ??= views
+      baseline ??= views.calls()
     }
     const another = await prepare()
     live.push(another)
-    views = 0
+    views.reset()
     await ctx.serial('agent/created', { agent: another, source: 'startup' })
     // One view plans the new Agent. A pass over the twelve already-open sessions
     // shows up here as thirteen, which is the regression.
-    assert.ok(views <= baseline, `creating a session read ${views} tool views with twelve sessions open; it must not re-plan them`)
+    assert.ok(views.calls() <= baseline, `creating a session read ${views.calls()} tool views with twelve sessions open; it must not re-plan them`)
     // The saving must not be a mask that was never applied.
     const step = await prepareStep(ctx, another)
     try {
       const declared = step.assembly.tools.map(tool => tool.name)
       assert.ok(OFFICIAL.filter(name => name !== 'write').every(name => !declared.includes(name)), 'the new session omits replaced official declarations')
     } finally { step.dispose() }
-    tools.definitions = original
+    views.restore()
   } finally { await shutdown(ctx) }
 }))
 
@@ -299,7 +312,7 @@ await test('PTC mode publishes the scoped SDK surface, hides the replaced offici
     await waitFor(() => names(agent).includes('ops_load_sdk'), { what: 'PTC SDK publication' })
     const held = await prepareStep(ctx, agent)
     try {
-      const admitted = ctx.get('tools').definitions(agent, held.toolSet).map(tool => tool.name)
+      const admitted = definitionNamesOf(ctx.get('tools'), agent, held.toolSet)
       for (const name of ['read', 'glob', 'grep']) assert.equal(admitted.includes(name), false, `PTC hides the replaced official ${name}`)
       for (const name of ['write']) assert.ok(admitted.includes(name), `PTC keeps the unreplaced official ${name}`)
     } finally { held.dispose() }
@@ -370,16 +383,28 @@ await test('mode-ops-ptc serves its own preset with the JSON directory, not the 
     const row = await ctx.plugin(OpsPtc, { required: true })
     const agent = await mint({ preset: 'ops-ptc', presentation: 'ptc', cwd })
     await waitFor(() => names(agent).includes('ops_discover_tool') && names(agent).includes('ops_tool_info'), { what: 'ops-ptc directory publication' })
-    for (const name of OFFICIAL) assert.ok(names(agent).includes(name), `official ${name} stays visible`)
+    for (const name of OFFICIAL) assert.ok(!names(agent).includes(name), `official ${name} is hidden`)
     assert.equal(names(agent).includes('ops_load_sdk'), false)
-    // The host may still expose its own resident tools; OPS PTC adds no resident API.
+    assert.ok(names(agent).includes('ops_stat'))
+    assert.equal(names(agent).includes(BASH_TOOL), true, 'ops-ptc publishes Bash by default')
     assert.equal(names(agent).includes(publicToolName('discover_tools')), false)
     const plain = await mint({ preset: 'ptc', presentation: 'ptc', cwd })
     const standard = await mint({ preset: 'standard', cwd })
     await wait(300)
     assert.equal(names(plain).includes('ops_discover_tool'), false)
     assert.equal(names(standard).includes('ops_discover_tool'), false)
+    assert.equal(names(plain).includes(BASH_TOOL), false, 'the ops-ptc row does not publish Bash to plain ptc')
+    assert.equal(names(standard).includes(BASH_TOOL), false, 'the ops-ptc row does not publish Bash to standard')
+    if (process.platform !== 'win32') {
+      const result = await executeCall(ctx, { agent, name: 'run_code', arguments: { description: 'verify direct Bash binding', code: "const bash = await tools.ops_bash({ description: 'default ops-ptc Bash', command: 'printf ops-ptc-bash-ready' }); return { kind: bash.kind, exitCode: bash.exitCode, stdout: bash.stdout.text }" } })
+      assert.equal(result.isError, false, JSON.stringify(result))
+      assert.deepEqual(result.value.result, { kind: 'foreground', exitCode: 0, stdout: 'ops-ptc-bash-ready' }, JSON.stringify(result.value))
+    }
     await row.dispose()
+    const bashOffRow = await ctx.plugin(OpsPtc, { required: true, bash: false })
+    await waitFor(() => names(agent).includes('ops_stat'), { what: 'ops-ptc bash:false remount' })
+    assert.equal(names(agent).includes(BASH_TOOL), false, 'bash:false withdraws the Bash tool')
+    await bashOffRow.dispose()
   } finally { await shutdown(ctx) }
 }))
 await test('mode-ops-ptc dynamicTools off withdraws the directory entirely', () => withTempDir('mode-ops-ptc-static', async cwd => {
@@ -391,11 +416,11 @@ await test('mode-ops-ptc dynamicTools off withdraws the directory entirely', () 
     await ctx.plugin(NodePtc, {})
     await ctx.plugin(OpsPtc, { required: true, dynamicTools: false })
     const agent = await mint({ preset: 'ops-ptc', presentation: 'ptc', cwd })
-    await wait(500)
+    await waitFor(() => names(agent).includes('ops_stat') && OFFICIAL.every(name => !names(agent).includes(name)))
     assert.equal(names(agent).includes('ops_discover_tool'), false, JSON.stringify(names(agent)))
     assert.equal(names(agent).includes('ops_tool_info'), false, JSON.stringify(names(agent)))
     assert.equal(names(agent).includes('ops_load_sdk'), false)
-    // The host may still expose its own resident tools; OPS PTC adds no resident API.
+    assert.ok(names(agent).includes('ops_stat'))
     assert.equal(names(agent).includes(publicToolName('discover_tools')), false)
   } finally { await shutdown(ctx) }
 }))

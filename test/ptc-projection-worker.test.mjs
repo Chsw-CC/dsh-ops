@@ -37,6 +37,30 @@ await test('all file observations validate and retain text, hex, stat and search
     assert.equal((await call(root, 'grep', { path: root, pattern: '[' })).error.code, 'INVALID_ARGUMENT')
   })
 })
+await test('clipped grep content validates with the file byte offset of the hidden match', async () => {
+  await withTempDir('ptc-grep-cut', async root => {
+    const file = path.join(root, 'long.txt')
+    const prefix = 'é'.repeat(100_000)
+    fs.writeFileSync(file, `lead\n${prefix}needle\n`)
+    const out = await call(root, 'grep', { path: file, pattern: 'needle', outputMode: 'content' })
+    assert.equal(out.status, 'error')
+    assert.equal(out.error.code, 'RESULT_PARTIAL')
+    assert.equal(out.data.truncatedBy, 'output-budget')
+    const [row] = out.data.items
+    assert.equal(row.truncatedInLine, true)
+    assert.equal(row.matchByte, Buffer.byteLength(`lead\n${prefix}`))
+    // Follow the wire offset through the actual bounded hex reader, not a character index.
+    const hex = await call(root, 'inspect_local_file', {
+      path: file, view: 'hex', offset: Math.floor(row.matchByte / 16) + 1, limit: 1,
+    })
+    assert.equal(hex.status, 'completed')
+    const [window] = hex.data.items
+    const bytes = Buffer.from(window.text.replaceAll(' ', ''), 'hex')
+    assert.equal(bytes.toString('utf8', row.matchByte - window.offset, row.matchByte - window.offset + 6), 'needle')
+    assert.ok(row.bytesOmitted > 0)
+    assert.equal(row.bytesTotal, Buffer.byteLength(row.text) + row.bytesOmitted)
+  })
+})
 await test('table observations validate actual lexical rows through the PTC output schema', async () => {
   await withTempDir('ptc-table', async root => {
     const file = path.join(root, 'rows.csv'); fs.writeFileSync(file, 'name,value\nalpha,01\n')

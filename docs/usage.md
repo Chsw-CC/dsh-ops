@@ -49,8 +49,8 @@ aggregates bounded PR, claim, CI and base-head facts without adding resident too
 | Item | Requirement |
 | --- | --- |
 | OS | Windows x64, Linux x64 or macOS 13+ (arm64 or Intel x64); OPS Bash is on by default on all of them (pinned payload on Windows, distribution Bash on POSIX) |
-| Node.js | `^22.19 \|\| >=24` (the `engines` field in `package.json`) |
-| Host | DSH `0.2.2-rc.1` or later in the 0.2.2 series |
+| Node.js | `^24.22.3 \|\| >=26.13.1` (the `engines` field in `package.json`) |
+| Host | DSH `>=0.2.3-0 <0.3.0-0 \|\| >=0.3.0-0 <0.3.1-0 \|\| >=0.4.0-alpha.1 <0.5.0-0` |
 | Target application | Initialized |
 
 ### macOS (arm64 and Intel)
@@ -154,7 +154,7 @@ refused — and the manifest gate fails if one appears. See
 
 ### Host compatibility and display metadata
 
-The 0.5 series declares `>=0.2.2-rc.1 <0.2.3-0` in `engines.dsh` and the DSH peer dependency. DSH 0.2.0/0.2.1 and earlier 0.2.2 previews are unsupported; use an older OPS release with those hosts. The adapter architecture remains, but its host APIs and development dependencies target 0.2.2-rc.1 natively. Version-range tests check metadata, not runtime coverage of future releases. Discovery and PTC definitions remain stable while the host captures each step's admitted tool set; selections commit at step end and cannot expand the current request. The live working-directory service is required, with no session-header execution fallback.
+dsh-ops 0.5.11 declares DSH `>=0.2.3-0 <0.3.0-0 || >=0.3.0-0 <0.3.1-0 || >=0.4.0-alpha.1 <0.5.0-0`: versions from 0.2.3 through 0.3.0, plus every 0.4.x prerelease from `0.4.0-alpha.1` and stable releases before 0.5.0. The range is enforced with prerelease-aware host checks; npm’s default peer matching can exclude synthetic intermediate prereleases. Version-range tests check metadata, not runtime coverage of unmeasured versions. Packaged-worker smoke tests cover real DSH 0.2.3-alpha.3, 0.2.3-alpha.4, 0.3.0-rc.3 and 0.3.0-rc.4 headless hosts; see [host integration troubleshooting](host-integration.md#dsh-04-compatibility) for the 0.4 ToolsService/PTC registry contracts, Cordis service-key checks and real `0.4.0-alpha.1` CLI install/Web boot. Development dependencies use DSH `0.3.0-rc.2` and Cordis `4.2.0`. Discovery and PTC definitions remain stable while the host captures each step's admitted tool set; selections commit at step end and cannot expand the current request. The live working-directory service is required, with no session-header execution fallback.
 
 The bundle icon comes from the root manifest. Each component exports its own
 `dsh-ops/<component>/icon` and `locale/*.json`; DSH 0.2.1 does not use a component's

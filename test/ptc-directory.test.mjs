@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { selectExecutor, executeCall, prepareStep } from './lib/executor.mjs'
+import { admissionCarrier, selectExecutor, executeCall, prepareStep } from './lib/executor.mjs'
 /** Real host/PTC loader integration; no native file operation is exercised here. */
 import { createScope } from '@deepseek-ai/dsh-scope'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
@@ -8,7 +8,10 @@ import Sandbox from '@deepseek-ai/dsh-sandbox-local'
 import NodePtc from '@deepseek-ai/dsh-ptc-runtime-node'
 import FileSystem from '@deepseek-ai/dsh-fs-local'
 import { mountPtc } from '../lib/publication/ptc.js'
+import { resolveModeConfig } from '../lib/presets/config.js'
+import { WizardActions } from '../lib/settings/wizard-actions.js'
 import { publicToolName } from '../lib/policy.js'
+import { toolDefinitions, toolExecutable, toolLookup } from '../lib/adapter/dsh/tools-compat.js'
 import { renderSdkDirectory } from '../lib/projections/ptc/directory.js'
 import { assert, test, report, TEST_HOME, waitFor, withTempDir } from './lib/harness.mjs'
 import { toolInfoDefinition } from '../lib/projections/ptc/tool-info.js'
@@ -21,7 +24,7 @@ const section = 'dsh-ops:repository-tooling:mode-ptc'
 const step = (ctx, agent) => ctx.serial('session/event', agent.session, { type: 'step/end' })
 async function assemblyFor(ctx, agent) { const step = await prepareStep(ctx, agent); try { return step.assembly } finally { step.dispose() } }
 const text = async (ctx, agent) => (await assemblyFor(ctx, agent)).sections.filter(row => row.name.startsWith(section)).map(row => row.text).join('\n')
-const configured = (ctx, agent) => ctx.get('tools').get(loader, agent)?.description.split('): ')[1]?.replace(/\.$/, '').split(', ') ?? []
+const configured = (ctx, agent) => toolLookup(ctx.get('tools'), loader, agent)?.description.split('): ')[1]?.replace(/\.$/, '').split(', ') ?? []
 async function setup(root, config = {}, gate = { allows: () => true }, profile = []) {
   const { ctx, tools: hostTools } = await bootHost()
   // A profile plugin's tool is inherited by every agent scope, which is the only
@@ -61,13 +64,16 @@ async function code(ctx, agent, body) {
 }
 async function visible(ctx, agent) {
   const captured = await prepareStep(ctx, agent)
-  try { return ctx.get('tools').schemas(agent, captured.toolSet).map(tool => tool.name).filter(name => name.startsWith('ops_')).sort() }
+  try { return toolDefinitions(ctx.get('tools'), agent, captured.toolSet).map(tool => tool.name).filter(name => name.startsWith('ops_')).sort() }
   finally { captured.dispose() }
 }
 async function direct(ctx, agent, name, args) {
   const captured = await prepareStep(ctx, agent)
-  try { return await ctx.get('tools').executable(name, agent, captured.toolSet).execute(args, { agent, toolSet: captured.toolSet, signal: new AbortController().signal }) }
-  finally { captured.dispose() }
+  try {
+    const tools = ctx.get('tools')
+    const definition = toolExecutable(tools, name, agent, captured.toolSet)
+    return await definition.execute(args, { agent, ...admissionCarrier(tools, captured.toolSet), signal: new AbortController().signal })
+  } finally { captured.dispose() }
 }
 const callable = (ctx, agent, raw) => code(ctx, agent, `return typeof tools.${publicToolName(raw)}==='function';`)
 const load = (ctx, agent, tools) => code(ctx, agent, `return await tools.${loader}({tools:${JSON.stringify(tools)}});`)
@@ -105,6 +111,7 @@ await test('loader names replace the directory; Node dispatch preserves next-ste
     assert.match(await text(ctx, b), /For on-demand APIs/)
     const sdk = (await assemblyFor(ctx, a)).sections.find(row => row.name === 'tools:sdk').text
     assert.match(sdk, /ops_result/); assert.match(sdk, /ttlMs/); assert.match(sdk, /maxBytes/)
+    assert.match(sdk, /type OpsSdkOutcome</u, 'the ordinary loader also shares identical outcome types')
   } finally { await shutdown(ctx) }
 }))
 for (const resident of [true, false]) for (const allowedTools of [[], ['stat'], ['read_files']]) {
@@ -137,7 +144,14 @@ await test('current authority narrows configured names; unavailable policy does 
     assert.equal((await load(ctx, agent, ['batch'])).error.code, 'POLICY_DENIED')
     assert.equal((await load(ctx, agent, ['grep', 'result'])).status, 'completed')
     state.available = false
-    await assert.rejects(() => text(ctx, agent), error => error.name === 'ToolActivationError' && error.cause?.message === 'policy unavailable')
+    // A host that wraps provider failures keeps its ToolActivationError; the 0.3
+    // registry surfaces the same failure unwrapped. Each dialect keeps its own
+    // exact shape — the wrapper name is asserted where it is part of the contract,
+    // and never relaxed to a bare text match. Neither may publish the stale SDK.
+    const legacyActivation = typeof ctx.get('tools').resolve === 'function'
+    await assert.rejects(() => text(ctx, agent), error => legacyActivation
+      ? error?.name === 'ToolActivationError' && error?.cause?.message === 'policy unavailable'
+      : error?.message === 'policy unavailable')
     state.available = true
     await step(ctx, agent)
     assert.equal(await callable(ctx, agent, 'grep'), true)
@@ -155,11 +169,11 @@ await test('revocation before commit and ownership withdrawal discard pending se
     assert.equal(await callable(ctx, agent, 'result'), true)
     permitted = false; notify()
     assert.equal(await text(ctx, agent), '')
-    await waitFor(() => ctx.get('tools').get(loader, agent) === undefined)
+    await waitFor(() => toolLookup(ctx.get('tools'), loader, agent) === undefined)
     await component.dispose()
     permitted = true
     const reloaded = await mount()
-    await waitFor(() => ctx.get('tools').get(loader, agent) !== undefined)
+    await waitFor(() => toolLookup(ctx.get('tools'), loader, agent) !== undefined)
     assert.equal(await callable(ctx, agent, 'result'), false)
     await reloaded.dispose()
   } finally { await shutdown(ctx) }
@@ -185,12 +199,12 @@ await test('disabled guidance, dynamic selection and unavailable worker publish 
       const agent = await mint()
       assert.doesNotMatch(await text(ctx, agent), /For on-demand APIs/)
       if (gate.guidance === false) assert.equal(await text(ctx, agent), '')
-      else assert.equal(ctx.get('tools').get(loader, agent), undefined)
+      else assert.equal(toolLookup(ctx.get('tools'), loader, agent), undefined)
     } finally { await shutdown(ctx) }
   }
 }))
 await test('typed directory publishes only discovery and tool info, then mounts one exact selection next step', () => withTempDir('ptc-directory-catalog', async root => {
-  const { ctx, mint } = await setup(root, {}, { typedDiscovery: true, allows: () => true, dynamic: true })
+  const { ctx, mint } = await setup(root, {}, { typedDiscovery: true, resident: false, allows: () => true, dynamic: true })
   try {
     const owner = await mint(), sibling = await mint()
     assert.deepEqual(await visible(ctx, owner), ['ops_discover_tool', 'ops_tool_info'])
@@ -215,7 +229,7 @@ await test('typed directory publishes only discovery and tool info, then mounts 
     assert.deepEqual(await visible(ctx, owner), ['ops_discover_tool', 'ops_stat', 'ops_tool_info'])
     // C8: the answer must be the mounted executor's own description, not the one-line
     // catalog summary; a length check stayed green when the source reverted.
-    const executorDescription = ctx.get('tools').get(publicToolName('stat'), owner)?.description
+    const executorDescription = toolLookup(ctx.get('tools'), publicToolName('stat'), owner)?.description
     assert.equal(typeof executorDescription, 'string')
     assert.equal(receipt.info.data?.description, executorDescription)
     const catalogEntry = loadToolIndex().entries.find(item => item.id === 'stat')
@@ -238,7 +252,7 @@ await test('a validated user catalog entry is listed once, without paying for a 
     // takes the exact-selection branch and would never exercise the search path.
     { id: 'zz-probe', name: 'zz probe entry', description: 'zz-inject-probe description', executor: 'grep' },
   ] }))
-  const { ctx, mint } = await setup(root, { toolIndexFile: 'catalogs/user-probe.json' }, { typedDiscovery: true, allows: () => true, dynamic: true })
+  const { ctx, mint } = await setup(root, { toolIndexFile: 'catalogs/user-probe.json' }, { typedDiscovery: true, resident: false, allows: () => true, dynamic: true })
   try {
     const owner = await mint()
     const guidance = await text(ctx, owner)
@@ -263,7 +277,7 @@ await test('a validated user catalog entry is listed once, without paying for a 
 }))
 
 await test('the system-prompt directory follows the current sandbox authority', () => withTempDir('ptc-directory-authority', async root => {
-  const { ctx, mint } = await setup(root, {}, { typedDiscovery: true, allows: () => true, dynamic: true })
+  const { ctx, mint } = await setup(root, {}, { typedDiscovery: true, resident: false, allows: () => true, dynamic: true })
   try {
     const owner = await mint()
     const writable = await text(ctx, owner)
@@ -285,7 +299,7 @@ await test('a corrupt user catalog degrades to the bundled directory instead of 
   fs.writeFileSync(path.join(catalogs, 'broken.json'), '{"version": 1, "tools": [')
   // D2: before the fallback the mount resolved but published nothing — the row
   // disappeared with no visible error, which is why degrading is the honest fix.
-  const { ctx, mint } = await setup(root, { toolIndexFile: 'catalogs/broken.json' }, { typedDiscovery: true, allows: () => true, dynamic: true })
+  const { ctx, mint } = await setup(root, { toolIndexFile: 'catalogs/broken.json' }, { typedDiscovery: true, resident: false, allows: () => true, dynamic: true })
   try {
     const owner = await mint()
     assert.deepEqual(await visible(ctx, owner), ['ops_discover_tool', 'ops_tool_info'])
@@ -297,23 +311,213 @@ await test('a corrupt user catalog degrades to the bundled directory instead of 
   } finally { await shutdown(ctx) }
 }))
 
-await test('typed discovery degrades to the ordinary tier when the row withholds loading', () => withTempDir('ptc-directory-no-loader', async root => {
-  // The directory tier publishes its two APIs, its prompt and the surface lock under
-  // one gate. Shipping the lock without them hid every profile tool behind a
-  // directory the model could never read.
-  const { ctx, mint } = await setup(root, {}, { typedDiscovery: true, allows: () => true, dynamic: false }, ['webctl_tools'])
+await test('the OPS baseline remains when the row withholds loading', () => withTempDir('ptc-directory-no-loader', async root => {
+  const { ctx, mint } = await setup(root, {}, { typedDiscovery: true, allows: () => true, dynamic: false }, ['webctl_tools', 'read'])
   try {
     const owner = await mint()
     const surface = await visible(ctx, owner)
     assert.equal(surface.includes('ops_discover_tool'), false, JSON.stringify(surface))
     assert.equal(surface.includes('ops_tool_info'), false)
-    // The ordinary tier, not a shell of one: exactly the resident API this row publishes.
-    assert.deepEqual(surface, ['ops_inspect_local_file'])
+    assert.equal(toolDefinitions(ctx.get('tools'), owner).some(tool => tool.name === 'read'), false)
+    assert.deepEqual(surface, ['inspect_local_file', 'grep', 'glob', 'write_file', 'edit_file', 'stat', 'remove', 'result'].map(publicToolName).sort())
     assert.doesNotMatch(await text(ctx, owner), /### Available tools/u)
-    // No lock either: an unselected profile tool stays visible instead of vanishing
+    // An unselected profile tool stays visible instead of vanishing
     // with no directory line to select it by.
-    const profile = ctx.get('tools').definitions(owner).map(definition => definition.name)
+    const profile = toolDefinitions(ctx.get('tools'), owner).map(definition => definition.name)
     assert.ok(profile.includes('webctl_tools'), JSON.stringify(profile))
+  } finally { await shutdown(ctx) }
+}))
+
+await test('the question tool reaches the PTC SDK without overriding host restrictions', () => withTempDir('ptc-ask', async root => {
+  const toolIndexFile = 'questions.json'
+  fs.writeFileSync(path.join(TEST_HOME, toolIndexFile), JSON.stringify({ version: 2, tools: [] }))
+  const { ctx, mint, hostTools } = await setup(root, { toolIndexFile }, { typedDiscovery: true, allows: () => true }, ['other_tool'])
+  try {
+    const unregister = hostTools.register({ name: 'ask_user_question', description: 'Ask the user',
+      parameters: { type: 'object', properties: { questions: { type: 'array', items: { type: 'object' } } } },
+      output: { schema: { type: 'object' }, render: () => [] },
+      execute: async ({ questions: [q] }) => ({ answers: [{ id: q.id, selected: [q.options[0].label] }] }) })
+    const agent = await mint()
+    const question = { id: 'confirm', question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] }
+    const ask = `return await tools.ask_user_question({ questions: [${JSON.stringify(question)}] })`
+    const sdk = (await assemblyFor(ctx, agent)).sections.find(row => row.name === 'tools:sdk').text
+    assert.match(sdk, /\bask_user_question:/)
+    assert.deepEqual(await code(ctx, agent, ask), { answers: [{ id: 'confirm', selected: ['Yes'] }] })
+    const bindings = 'return [typeof tools.ask_user_question, typeof tools.other_tool]'
+    assert.deepEqual(await code(ctx, agent, bindings), ['function', 'undefined'])
+    for (const filter of [{ allow: ['other_tool'] }, { deny: ['ask_user_question'] }]) {
+      const lift = agent.ctx.get('tools').restrict(filter)
+      try { assert.deepEqual(await code(ctx, agent, bindings), ['undefined', 'undefined']) } finally { lift() }
+    }
+    const unguard = hostTools.guard(exec => exec.name === 'ask_user_question' ? 'Questions blocked by host' : undefined)
+    try {
+      assert.match(await code(ctx, agent, ask + '.catch(error => error.message)'), /Questions blocked by host/)
+    } finally { unguard() }
+    unregister()
+    assert.deepEqual(await code(ctx, agent, bindings), ['undefined', 'undefined'])
+  } finally { await shutdown(ctx) }
+}))
+
+await test('Team admission is independent of sibling host selections', () => withTempDir('team-admission', async root => {
+  const file = 'team-admission.json', names = ['team_task_list', 'ordinary_probe']
+  fs.writeFileSync(path.join(TEST_HOME, file), JSON.stringify({ version: 2, tools: names.map(name => ({
+    id: name, name, description: name, kind: 'host', target: name,
+  })) }))
+  const { ctx, mint } = await setup(root, { toolIndexFile: file }, { typedDiscovery: true, allows: () => true, dynamic: true }, names)
+  let enabled = false
+  ctx.provide('agentTeams', { isEnabled: () => enabled })
+  try {
+    const agent = await mint()
+    const select = name => direct(ctx, agent, publicToolName('discover_tool'), { query: 'id:' + name })
+    const [denied, allowed] = await Promise.all(names.map(select))
+    assert.match(denied.error?.message ?? '', /Team mode is off/, JSON.stringify(denied))
+    assert.equal(allowed.status, 'completed')
+    await step(ctx, agent)
+    assert.deepEqual(await code(ctx, agent, 'return [typeof tools.team_task_list, typeof tools.ordinary_probe]'), ['undefined', 'function'])
+    enabled = true
+    assert.equal((await select(names[0])).status, 'completed')
+    await step(ctx, agent)
+    assert.equal(await code(ctx, agent, 'return typeof tools.team_task_list'), 'function')
+    enabled = false
+    assert.match((await select(names[0])).error.message, /Team mode is off/)
+    const restore = agent.ctx.get('tools').restrict({ deny: ['ordinary_probe'] })
+    try {
+      const unavailable = await select(names[1])
+      assert.equal(unavailable.error?.code, 'EXECUTOR_UNAVAILABLE', JSON.stringify(unavailable))
+      assert.match(unavailable.error.message, /Re-selecting cannot enable it/)
+    } finally { restore() }
+    assert.equal(await code(ctx, agent, 'return typeof tools.ordinary_probe'), 'function')
+  } finally { await shutdown(ctx) }
+}))
+
+await test('one maintenance call produces a selectable PTC binding without invoking it', () => withTempDir('maintenance', async root => {
+  const file = 'maintenance.json'
+  const { ctx, mint } = await setup(root, { toolIndexFile: file }, { typedDiscovery: true, allows: () => true, dynamic: true }, ['webctl_tools'])
+  try {
+    const route = { provider: 'fixture', model: 'test' }
+    let calls = 0
+    const llm = { listProviders: () => [{ id: route.provider }], listModels: async () => [{ id: route.model }],
+      async *stream(request) {
+        calls++
+        const name = publicToolName('submit_and_check_catalog')
+        assert.deepEqual(request.tools.map(tool => tool.name), [name])
+        const entries = [{ index: 0, name: 'Web', description: 'Find pages' }]
+        yield { type: 'block-end', block: { type: 'tool-call', name, arguments: JSON.stringify({ entries }) } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      } }
+    const wizard = new WizardActions({ context: ctx, llm: () => llm, config: () => ({ 'ops-ptc': { toolIndexFile: file } }),
+      tools: () => ({ definitions: () => [{ name: 'webctl_tools', description: 'Find pages' }] }) })
+    const { revision } = wizard.maintenanceTarget()
+    assert.equal(calls, 0)
+    const report = await wizard.maintain({ route, revision, draft: 'Organize' }, new AbortController().signal)
+    assert.deepEqual(report.success, ['webctl_tools'], JSON.stringify(report))
+    assert.equal(calls, 1)
+    const owner = await mint()
+    const receipt = await code(ctx, owner, `return await tools.ops_discover_tool({query:'id:webctl_tools'})`)
+    assert.equal(receipt.status, 'completed', JSON.stringify(receipt))
+    await step(ctx, owner)
+    assert.equal(await code(ctx, owner, 'return typeof tools.webctl_tools'), 'function')
+  } finally { await shutdown(ctx) }
+}))
+
+const turnEvent = (ctx, agent, type, data) => ctx.serial('session/event', agent.session, { type, data })
+async function beginTurn(ctx, agent, turn) {
+  await turnEvent(ctx, agent, 'turn/start', { turn })
+  await turnEvent(ctx, agent, 'user/message', { source: { kind: 'user' }, role: 'user' })
+}
+const finishTurn = (ctx, agent, turn, kind = 'completed') => turnEvent(ctx, agent, 'turn/end', { turn, reason: { kind } })
+
+await test('host pins require a catalog and cannot name transport or OPS bindings', () => {
+  const row = { toolIndexFile: 'tools.json' }
+  for (const value of ['compress', ['run_code'], ['ops_remove'], ['*'], [null], null]) {
+    assert.throws(() => resolveModeConfig({ ...row, pinnedHostTools: value }, 'ops-ptc'), /pinnedHostTools/)
+  }
+  assert.throws(() => resolveModeConfig({ pinnedHostTools: ['compress'] }, 'ops-ptc'), /toolIndexFile/)
+  assert.throws(() => resolveModeConfig({ ...row, pinnedHostTools: ['compress'] }, 'ptc'), /ops-ptc/)
+  assert.deepEqual(resolveModeConfig({ ...row, pinnedHostTools: ['compress', 'compress'] }, 'ops-ptc').pinnedHostTools, ['compress'])
+})
+
+await test('explicit pins follow host targets across turns and agents, never arbitrary names or catalog aliases', () => withTempDir('ptc-pin', async root => {
+  const file = 'pinned.json', name = 'compress', other = 'search_context'
+  const save = target => fs.writeFileSync(path.join(TEST_HOME, file), JSON.stringify({ version: 2, tools: [
+    { id: 'summary', name: 'Summary', description: 'Summarize text', kind: 'host', target },
+    { id: 'find', name: 'Find', description: 'Find text', kind: 'host', target: other },
+  ] }))
+  save(name)
+  const { ctx, mint, removeProfile } = await setup(root, { toolIndexFile: file, pinnedHostTools: [name, 'not_listed'] },
+    { typedDiscovery: true, allows: () => true, dynamic: true }, [name, other, 'not_listed'])
+  try {
+    const check = agent => code(ctx, agent, 'return [typeof tools.compress, typeof tools.search_context, typeof tools.not_listed].join("/")')
+    const agent = await mint()
+    assert.equal(await check(agent), 'function/undefined/undefined')
+    assert.doesNotMatch(await text(ctx, agent), /- summary:/)
+    await code(ctx, agent, 'return await tools.compress({})')
+    await beginTurn(ctx, agent, 1); await finishTurn(ctx, agent, 1)
+    assert.equal(await check(agent), 'function/undefined/undefined')
+    assert.equal(await check(await mint()), 'function/undefined/undefined')
+    save(other)
+    await ctx.serial('dsh-ops/catalog-saved', path.resolve(TEST_HOME, file))
+    assert.equal(await check(agent), 'undefined/undefined/undefined')
+    save(name)
+    await ctx.serial('dsh-ops/catalog-saved', path.resolve(TEST_HOME, file))
+    assert.equal(await check(agent), 'function/undefined/undefined')
+    removeProfile()
+    assert.equal(await check(agent), 'undefined/undefined/undefined')
+  } finally { await shutdown(ctx) }
+}))
+
+await test('a completed idle turn releases dynamic bindings, preserving discovery and sibling scopes', () => withTempDir('idle', async root => {
+  const file = 'idle-probe.json', name = 'weather_probe'
+  fs.writeFileSync(path.join(TEST_HOME, file), JSON.stringify({ version: 2, tools: [
+    { id: name, name, description: 'Read the forecast; additional detail.', kind: 'host', target: name },
+    { id: 'alias', name: 'Other forecast', description: 'Forecast alias', kind: 'host', target: name },
+  ] }))
+  const { ctx, mint } = await setup(root, { toolIndexFile: file }, { typedDiscovery: true, allows: () => true, dynamic: true }, [name])
+  try {
+    const a = await mint(), b = await mint()
+    const select = (agent, id) => direct(ctx, agent, publicToolName('discover_tool'), { query: 'id:' + id })
+    const has = agent => code(ctx, agent, 'return typeof tools.weather_probe')
+    const base = await visible(ctx, a)
+    const initial = await text(ctx, a)
+    assert.match(initial, /weather_probe — Read the forecast/u)
+    assert.doesNotMatch(initial, /weather_probe: weather_probe/u)
+    await beginTurn(ctx, a, 1)
+    for (const id of [name, 'alias', 'read']) assert.equal((await select(a, id)).status, 'completed')
+    await select(b, name); await step(ctx, b)
+    for (let i = 0; i < 5; i++) await step(ctx, a)
+    assert.equal(await has(a), 'function')
+    assert.ok((await visible(ctx, a)).includes('ops_read_files'))
+    const sdk = (await assemblyFor(ctx, a)).sections.find(s => s.name === 'tools:sdk').text
+    assert.doesNotMatch(sdk, /tools\.ops_load_sdk/u, 'catalog scopes do not expose a loader')
+    await code(ctx, a, 'return await tools.weather_probe({})')
+    await step(ctx, a); await finishTurn(ctx, a, 1)
+    assert.equal(await has(a), 'function')
+    assert.deepEqual(await visible(ctx, a), base)
+    for (const [n, kind] of [[2, 'aborted'], [3, 'error'], [4, 'max-tokens']]) {
+      await beginTurn(ctx, a, n); await finishTurn(ctx, a, n, kind)
+      assert.equal(await has(a), 'function')
+    }
+    await beginTurn(ctx, a, 5)
+    await direct(ctx, a, publicToolName('tool_info'), { id: name })
+    await step(ctx, a); await finishTurn(ctx, a, 5)
+    assert.equal(await has(a), 'undefined')
+    assert.equal(await has(b), 'function')
+    assert.equal(await text(ctx, a), initial)
+    assert.equal((await select(a, name)).status, 'completed')
+    await step(ctx, a); assert.equal(await has(a), 'function')
+  } finally { await shutdown(ctx) }
+}))
+
+await test('the SDK loader drops only idle selections after a completed user turn', () => withTempDir('loader-idle', async root => {
+  const { ctx, mint } = await setup(root, { allowedTools: ['grep', 'stat'], alwaysLoaded: ['stat'] })
+  try {
+    const a = await mint(), base = await visible(ctx, a)
+    await beginTurn(ctx, a, 1); await load(ctx, a, ['grep']); await step(ctx, a)
+    assert.equal(await callable(ctx, a, 'grep'), true)
+    await finishTurn(ctx, a, 1)
+    assert.deepEqual(await visible(ctx, a), base)
+    assert.equal((await load(ctx, a, ['grep'])).status, 'completed')
+    await step(ctx, a); assert.equal(await callable(ctx, a, 'grep'), true)
   } finally { await shutdown(ctx) }
 }))
 
@@ -326,8 +530,8 @@ await test('a host catalog entry is described but stays behind the lock until se
   const { ctx, mint } = await setup(root, { toolIndexFile: 'catalogs/host-probe.json' }, { typedDiscovery: true, allows: () => true, dynamic: true }, ['webctl_tools'])
   try {
     const owner = await mint()
-    const profile = () => ctx.get('tools').definitions(owner).map(definition => definition.name)
-    assert.deepEqual(await visible(ctx, owner), ['ops_discover_tool', 'ops_tool_info'])
+    const profile = () => toolDefinitions(ctx.get('tools'), owner).map(definition => definition.name)
+    assert.ok((await visible(ctx, owner)).includes('ops_stat'))
     // Described, not published: the directory line is how the model learns it exists,
     // and paying for its schema before the model asks is the cost the lock removes.
     assert.match(await text(ctx, owner), /- webctl: Web fetch and search — Fetch and search web pages/u)
@@ -348,15 +552,30 @@ await test('a host catalog entry is described but stays behind the lock until se
   } finally { await shutdown(ctx) }
 }))
 
-await test('a tool registered after the lock installs never reaches the surface', () => withTempDir('ptc-directory-late-tool', async root => {
-  // The deny list can only name what the registry shows when it is derived. A plugin or
-  // MCP server that connects while the session is idle would therefore appear on its
-  // own unless the lock re-derives on the host's registry change event.
-  const { ctx, mint, hostTools } = await setup(root, {}, { typedDiscovery: true, allows: () => true, dynamic: true }, ['webctl_tools'])
+await test('bundled OPS discovery preserves existing and late profile tools', () => withTempDir('ptc-directory-inherit', async root => {
+  const { ctx, mint, hostTools } = await setup(root, {}, { typedDiscovery: true, allows: () => true, dynamic: true }, ['github_help'])
   try {
     const owner = await mint()
-    assert.deepEqual(await visible(ctx, owner), ['ops_discover_tool', 'ops_tool_info'])
-    const names = () => ctx.get('tools').definitions(owner).map(definition => definition.name)
+    assert.ok((await visible(ctx, owner)).includes('ops_stat'))
+    assert.deepEqual(await code(ctx, owner, 'return await tools.github_help({});'), {})
+    const remove = hostTools.register({ name: 'late_tools', description: 'registered mid-session',
+      parameters: { type: 'object', properties: {} }, output: { schema: { type: 'object' }, render: () => [] }, execute: async () => ({}) })
+    assert.deepEqual(await code(ctx, owner, 'return await tools.late_tools({});'), {})
+    remove()
+    assert.equal(await code(ctx, owner, 'return typeof tools.late_tools;'), 'undefined')
+  } finally { await shutdown(ctx) }
+}))
+
+await test('an explicit catalog also locks late profile tools', () => withTempDir('ptc-directory-late-tool', async root => {
+  const catalogs = path.join(TEST_HOME, 'catalogs')
+  fs.mkdirSync(catalogs, { recursive: true })
+  fs.writeFileSync(path.join(catalogs, 'locked.json'), JSON.stringify({ version: 2, tools: [] }))
+  const { ctx, mint, hostTools } = await setup(root, { toolIndexFile: 'catalogs/locked.json' },
+    { typedDiscovery: true, allows: () => true, dynamic: true }, ['webctl_tools'])
+  try {
+    const owner = await mint()
+    assert.ok((await visible(ctx, owner)).includes('ops_stat'))
+    const names = () => toolDefinitions(ctx.get('tools'), owner).map(definition => definition.name)
     assert.equal(names().includes('webctl_tools'), false)
     hostTools.register({ name: 'late_tools', description: 'registered mid-session',
       parameters: { type: 'object', properties: {} }, output: { schema: { type: 'object' }, render: () => [] }, execute: async () => ({}) })
@@ -372,7 +591,7 @@ await test('a catalog entry for a tool that unregistered is refused, not mounted
     { id: 'webctl', name: 'Web fetch', description: 'Fetch web pages', kind: 'host', target: 'webctl_tools' },
   ] }))
   const { ctx, mint, hostTools, removeProfile } = await setup(root, { toolIndexFile: 'catalogs/gone-probe.json' },
-    { typedDiscovery: true, allows: () => true, dynamic: true }, ['webctl_tools'])
+    { typedDiscovery: true, resident: false, allows: () => true, dynamic: true }, ['webctl_tools'])
   try {
     const owner = await mint()
     assert.deepEqual(await visible(ctx, owner), ['ops_discover_tool', 'ops_tool_info'])
@@ -395,10 +614,10 @@ await test('two catalog ids may name one host target without fighting over the l
     { id: 'web-search', name: 'Web search', description: 'Search the web', kind: 'host', target: 'webctl_tools' },
   ] }))
   const { ctx, mint } = await setup(root, { toolIndexFile: 'catalogs/shared-probe.json' },
-    { typedDiscovery: true, allows: () => true, dynamic: true }, ['webctl_tools'])
+    { typedDiscovery: true, resident: false, allows: () => true, dynamic: true }, ['webctl_tools'])
   try {
     const owner = await mint()
-    const names = () => ctx.get('tools').definitions(owner).map(definition => definition.name)
+    const names = () => toolDefinitions(ctx.get('tools'), owner).map(definition => definition.name)
     assert.equal(names().includes('webctl_tools'), false)
     await code(ctx, owner, `return await tools.ops_discover_tool({query:'id:web-fetch'});`)
     await code(ctx, owner, `return await tools.ops_discover_tool({query:'id:web-search'});`)
@@ -419,4 +638,145 @@ await test('tool info declares only the reachable success shape', () => {
   assert.equal('available' in data, false)
   assert.deepEqual(data.status.enum, ['completed'])
 })
+const hostEntry = id => ({ id, kind: 'host', target: id + '_tools', name: id, description: id + ' fixture' })
+function catalogWizard(ctx, file, proposed, options = {}) {
+  return new WizardActions({ context: ctx, config: () => ({ 'ops-ptc': { toolIndexFile: file } }),
+    llm: () => ({ listProviders: () => [{ id: 'p' }], listModels: async () => [{ id: 'm' }],
+      async *stream() { yield { type: 'text-delta', text: JSON.stringify({ tools: proposed }) } } }), ...options })
+}
+const route = { provider: 'p', model: 'm' }
+await test('the first wizard save refreshes the mounted directory without remounting or exposing a schema', () => withTempDir('ptc-directory-first', async root => {
+  const file = 'catalogs/initial.json'
+  const { ctx, mint } = await setup(root, { toolIndexFile: file }, { typedDiscovery: true, allows: () => true }, ['fresh_tools'])
+  try {
+    const a = await mint(), b = await mint()
+    const info = () => direct(ctx, a, publicToolName('tool_info'), { id: 'fresh' })
+    assert.equal((await info()).error.code, 'NOT_FOUND')
+    const alias = { id: 'local-info', executor: 'stat', name: 'File', description: 'Stat alias' }
+    const saved = await catalogWizard(ctx, file, [hostEntry('fresh'), alias]).run(route)
+    assert.equal(saved.status, 'written', JSON.stringify(saved))
+    assert.equal((await info()).data?.executor, 'fresh_tools', 'the existing agent sees the new index immediately')
+    for (const agent of [a, b, await mint()]) {
+      const directory = await text(ctx, agent)
+      assert.match(directory, /- fresh — fresh fixture/u)
+      assert.doesNotMatch(directory, /- (stat|local-info): /u)
+      assert.equal((await direct(ctx, agent, publicToolName('tool_info'), { id: 'local-info' })).error.code, 'NOT_FOUND')
+      assert.ok(await callable(ctx, agent, 'stat'))
+    }
+    const picked = await direct(ctx, a, publicToolName('discover_tool'), { query: 'id:fresh' })
+    assert.equal(picked.data.tool, 'fresh_tools')
+    const exposed = agent => toolDefinitions(ctx.get('tools'), agent).some(tool => tool.name === 'fresh_tools')
+    assert.equal(exposed(a), false)
+    await step(ctx, a)
+    assert.equal(exposed(a), true)
+    assert.equal(exposed(b), false)
+    assert.deepEqual(await code(ctx, a, 'return await tools.fresh_tools({});'), {})
+  } finally { await shutdown(ctx) }
+}))
+
+await test('replacing the directory revokes removed selections and preserves stable aliases, pending tools and policy', () => withTempDir('ptc-directory-refresh', async root => {
+  const file = 'regenerate.json'
+  const alias = { id: 'probe-alias', executor: 'grep', name: 'Alias', description: 'Existing alias' }
+  const old = [hostEntry('old'), hostEntry('pending'), hostEntry('stay'), alias]
+  fs.writeFileSync(path.join(TEST_HOME, file), JSON.stringify({ version: 2, tools: old }))
+  const { ctx, mint } = await setup(root, { toolIndexFile: file, allowedTools: ['grep', 'stat', 'edit_file'] },
+    { typedDiscovery: true, resident: false, allows: () => true }, ['old_tools', 'pending_tools', 'stay_tools', 'new_tools'])
+  try {
+    const owner = await mint(), reader = await mint()
+    reader.session.mode = 'read-only'
+    await ctx.serial('session/event', reader.session, { type: 'sandbox/mode' })
+    const profile = () => toolDefinitions(ctx.get('tools'), owner).map(item => item.name)
+    const discover = query => direct(ctx, owner, publicToolName('discover_tool'), { query })
+    for (const id of ['old', 'stay', 'probe-alias', 'search']) assert.equal((await discover('id:' + id)).status, 'completed')
+    await step(ctx, owner)
+    assert.ok(profile().includes('old_tools'))
+    for (const id of ['pending', 'stat']) assert.equal((await discover('id:' + id)).status, 'completed')
+    const proposed = [hostEntry('new'), hostEntry('stay'), { ...alias, id: 'writer', executor: 'edit_file' }]
+    const wizard = catalogWizard(ctx, file, proposed)
+    const result = await wizard.run(route)
+    assert.equal(result.status, 'preview', JSON.stringify(result))
+    assert.doesNotMatch(await text(ctx, owner), /- new — new fixture/u)
+    const saved = await wizard.apply({ id: result.preview.id, mode: 'replace' })
+    assert.equal(saved.status, 'written', JSON.stringify(saved))
+    assert.equal(profile().includes('old_tools'), false)
+    assert.ok(profile().includes('stay_tools'))
+    assert.equal(profile().includes('pending_tools'), false)
+    assert.equal(profile().includes('new_tools'), false)
+    assert.equal((await direct(ctx, owner, publicToolName('tool_info'), { id: 'old' })).error.code, 'NOT_FOUND')
+    assert.ok((await discover('new_tools')).data.matches.some(item => item.id === 'new'))
+    assert.match(await text(ctx, owner), /- writer: /u)
+    assert.doesNotMatch(await text(ctx, reader), /- writer: |[-] old — /u)
+    assert.equal(await callable(ctx, owner, 'grep'), true, 'losing an alias keeps the other selection')
+    assert.equal(await callable(ctx, owner, 'stat'), false, 'a refresh is not a step boundary')
+    await step(ctx, owner)
+    assert.equal(await callable(ctx, owner, 'stat'), true)
+    assert.equal(profile().includes('pending_tools'), false)
+    assert.equal((await discover('id:new')).status, 'completed')
+    await step(ctx, owner)
+    assert.deepEqual(await code(ctx, owner, 'return await tools.new_tools({});'), {})
+    assert.doesNotMatch(await text(ctx, await mint()), /- old — |[-] pending — /u)
+  } finally { await shutdown(ctx) }
+}))
+
+await test('a different catalog, a failed reload and a reused ID never transfer a selection', () => withTempDir('ptc-directory-stale', async root => {
+  const file = 'guarded.json', absolute = path.join(TEST_HOME, file)
+  const save = item => fs.writeFileSync(absolute, JSON.stringify({ version: 2, tools: [item] }))
+  save(hostEntry('old'))
+  const { ctx, mint } = await setup(root, { toolIndexFile: file }, { typedDiscovery: true, allows: () => true }, ['old_tools', 'other_tools'])
+  try {
+    const a = await mint(), b = await mint()
+    const pick = agent => direct(ctx, agent, publicToolName('discover_tool'), { query: 'id:old' })
+    for (const agent of [a, b]) assert.equal((await pick(agent)).status, 'completed')
+    await step(ctx, a)
+    fs.writeFileSync(absolute, '{')
+    ctx.emit('dsh-ops/catalog-saved', path.join(TEST_HOME, 'another.json'))
+    assert.throws(() => ctx.emit('dsh-ops/catalog-saved', absolute))
+    assert.match(await text(ctx, a), /- old — old fixture/u)
+    save({ ...hostEntry('other'), id: 'old' })
+    ctx.emit('dsh-ops/catalog-saved', absolute)
+    await step(ctx, b)
+    for (const agent of [a, b]) {
+      assert.match(await text(ctx, agent), /- old: other/u)
+      assert.ok(!toolDefinitions(ctx.get('tools'), agent).some(item => ['old_tools', 'other_tools'].includes(item.name)))
+    }
+  } finally { await shutdown(ctx) }
+}))
+
+await test('a default catalog becomes visible only after its settings binding succeeds', () => withTempDir('ptc-directory-default', async root => {
+  const { ctx, mint } = await setup(root, {}, { typedDiscovery: true, allows: () => true }, ['default_tools'])
+  try {
+    const agent = await mint()
+    let attempts = 0
+    const wizard = catalogWizard(ctx, undefined, [hostEntry('default')], { config: () => ({}),
+      settings: () => ({ async update() { if (++attempts === 1) throw new Error('unavailable') } }) })
+    assert.equal((await wizard.run(route)).status, 'failed')
+    assert.doesNotMatch(await text(ctx, agent), /- default — default fixture/u)
+    assert.equal((await wizard.run(route)).status, 'unchanged')
+    assert.equal(attempts, 2)
+    for (const current of [agent, await mint()]) {
+      assert.match(await text(ctx, current), /- default — default fixture/u)
+      assert.equal(await code(ctx, current, 'return typeof tools.default_tools;'), 'undefined')
+    }
+  } finally { await shutdown(ctx) }
+}))
+
+await test('a wizard save through an aliased home refreshes the same physical catalog', () => withTempDir('catalog-alias', async root => {
+  const home = path.join(root, 'home'), alias = path.join(root, 'alias')
+  fs.mkdirSync(home)
+  fs.symlinkSync(home, alias, process.platform === 'win32' ? 'junction' : 'dir')
+  const file = 'tools.json', absolute = path.join(home, file)
+  const { ctx, mint } = await setup(root, { toolIndexFile: path.relative(TEST_HOME, path.join(alias, file)) },
+    { typedDiscovery: true, allows: () => true }, ['fresh_tools'])
+  try {
+    const agent = await mint()
+    const events = []
+    ctx.on('dsh-ops/catalog-saved', saved => events.push(saved))
+    const wizard = catalogWizard(ctx, file, [hostEntry('fresh')], { env: { DSH_HOME: alias } })
+    const result = await wizard.run(route)
+    assert.equal(result.status, 'written', JSON.stringify(result))
+    assert.deepEqual(events, [absolute])
+    assert.match(await text(ctx, agent), /- fresh — fresh fixture/u)
+  } finally { await shutdown(ctx) }
+}))
+
 report('ptc-directory')

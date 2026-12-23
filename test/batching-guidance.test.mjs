@@ -12,11 +12,49 @@ import { Context } from '@deepseek-ai/cordis'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import Sandbox from '@deepseek-ai/dsh-sandbox-local'
 import FileSystem from '@deepseek-ai/dsh-fs-local'
-import { BATCHING_GUIDANCE_ID, BATCHING_GUIDANCE_REVISION, BATCHING_NOTICE_ID, BATCHING_NOTICE_SOURCE_KIND, LOAD_PROSE_ANCHOR, LOAD_SECTION_HEADING, LOAD_TABLE_ROW_PREFIX, SANDBOX_SECTION_HEADING, loadBatchingGuidance, outputModeFromInstructions, renderBatchingGuidance as renderWithOutputMode } from '../lib/ptc/batching-guidance.js'
+import { createProgramLatch, opsRules, analyzeProgram, violationsOf, BATCHING_GUIDANCE_ID, BATCHING_GUIDANCE_REVISION, BATCHING_NOTICE_ID, BATCHING_NOTICE_SOURCE_KIND, LOAD_PROSE_ANCHOR, LOAD_SECTION_HEADING, LOAD_TABLE_ROW_PREFIX, SANDBOX_SECTION_HEADING, loadBatchingGuidance, outputModeFromInstructions, renderBatchingGuidance as renderWithOutputMode } from '../lib/ptc/batching-guidance.js'
 
 /** The editable guidance file shipped at the package root, outside the build output. */
 const GUIDANCE_FILE = path.join(PACKAGE_ROOT, 'prompts', 'batching-guidance.md')
 const renderBatchingGuidance = (text, surface) => renderWithOutputMode(text, { outputMode: 'return', ...surface })
+
+await test('OPS system examples require step admission and the correct runtime output mode', () => {
+  const render = (names, outputMode = 'inspect', available = true) => opsRules({ outputMode, sandbox: 'read-only' }, new Set(names), available)
+  assert.equal(render([]), '')
+  assert.doesNotMatch(render(['ops_inspect_local_file', 'ops_edit_file'], 'neutral'), /joined:true|expectedRevision/)
+  assert.doesNotMatch(render(['ops_discover_tool', 'ops_read_files']), /id:read/)
+  assert.doesNotMatch(render([]), /To write, send|sandbox_permissions/)
+  const latch = createProgramLatch(() => ({ resident: [] }), true), agent = {}
+  assert.equal(latch.observe(agent, 'await tools.a({})'), undefined)
+  assert.equal(latch.stats(agent).total, 0)
+  const text = render(['ops_inspect_local_file', 'ops_glob', 'ops_discover_tool', 'subagent'])
+  assert.match(text, /via inspect/); assert.match(text, /id:read/); assert.match(text, /Delegate only/)
+  assert.match(text, /clipped lines/); assert.match(text, /investigate without changing state/)
+  assert.match(text, /Partial coverage is not proof of absence/)
+  assert.doesNotMatch(text, /ops_bash|ops_grep|ops_read_files|snippets/)
+  assert.doesNotMatch(text, /expectedRevision|return\(/)
+  assert.doesNotMatch(render(['ops_discover_tool'], 'return', false), /id:read/)
+})
+
+await test('OPS guidance tracks capabilities, not registrations or model identity', () => {
+  const names = new Set(['ops_glob', 'ops_grep', 'ops_edit_file', 'ops_write_file', 'ops_remove', 'ops_result', 'ops_bash', 'research'])
+  const render = (sandbox, outputMode) => opsRules({ sandbox, outputMode }, names, false)
+  for (const mode of ['read-only', undefined]) {
+    assert.doesNotMatch(render(mode, 'inspect'), /ops_edit_file|ops_write_file|ops_remove|expectedRevision/)
+  }
+  const text = render('workspace-write', 'console')
+  for (const part of ['via console.log', 'ops_glob({})', 'ops_grep', 'ops_edit_file', 'expectedRevision',
+    'ops_write_file', 'ops_remove', 'A job ID is pending', 'a reference is not authority', 'search snippets']) {
+    assert.ok(text.includes(part), part)
+  }
+  assert.doesNotMatch(text, /ops_inspect_local_file|id:read|Delegate only/)
+  assert.match(render('danger-full-access', 'return'), /via return/)
+  assert.doesNotMatch(render('workspace-write', 'neutral'), /via inspect|via console|via return/)
+  names.clear(); names.add('ops_discover_tool'); names.add('ops_read_files')
+  const active = opsRules({ outputMode: 'inspect' }, names, true)
+  assert.match(active, /ops_read_files/); assert.doesNotMatch(active, /id:read|ops_bash|ops_remove/)
+  assert.equal(text.split('## Available this step')[0], active.split('## Available this step')[0])
+})
 
 await test('the shipped guidance is English Markdown with its host-source identity', () => {
   // The wording is editable data, so pin its structure and the rules delivery relies on.
@@ -29,7 +67,7 @@ await test('the shipped guidance is English Markdown with its host-source identi
   assert.equal(BATCHING_NOTICE_SOURCE_KIND, 'dsh-ops:batching-notice')
   assert.notEqual(BATCHING_NOTICE_SOURCE_KIND, 'dsh-ops:batching-guidance')
   // A wording or format change is a product change and must bump the revision.
-  assert.equal(BATCHING_GUIDANCE_REVISION, '10')
+  assert.equal(BATCHING_GUIDANCE_REVISION, '13')
 })
 
 await test('the guidance loader returns exactly the shipped Markdown file', () => {
@@ -192,12 +230,17 @@ await test('the core rules require JSON-safe completions', () => {
 await test('the shipped lesson measures its declared trimmed size', () => {
   // The trim record in the PR declares this size; a wording edit must bump the
   // revision and this number together. The 84 B delivery prefix is counted separately.
-  assert.equal(Buffer.byteLength(loadBatchingGuidance(), 'utf8'), 8930)
+  assert.equal(Buffer.byteLength(loadBatchingGuidance(), 'utf8'), 7451)
 })
+
+const loaderExampleSurface = {
+  loader: true, resident: ['ops_inspect_local_file'],
+  loadable: ['ops_glob', 'ops_grep', 'ops_read_files', 'ops_stat'],
+}
 
 await test('a loader scope adapts output markers to its declared host contract', () => {
   const text = loadBatchingGuidance()
-  const rendered = renderBatchingGuidance(text, { loader: true, resident: [], outputMode: 'return' })
+  const rendered = renderBatchingGuidance(text, { ...loaderExampleSurface, outputMode: 'return' })
   assert.notEqual(rendered, text)
   assert.match(rendered, /return \(\{ loaded:/)
   assert.equal(renderBatchingGuidance('', { loader: false, resident: ['ops_glob'], loadable: [], outputMode: 'inspect' }), '')
@@ -246,7 +289,7 @@ await test('Node PTC per-call execution supports function-body top-level return'
 
 await test('shared output markers render only for known host contracts', () => {
   const text = loadBatchingGuidance()
-  const surface = { loader: true, resident: [], loadable: [] }
+  const surface = loaderExampleSurface
   const inspect = renderBatchingGuidance(text, { ...surface, outputMode: 'inspect' })
   const legacyReturn = renderBatchingGuidance(text, { ...surface, outputMode: 'return' })
   const legacyConsole = renderBatchingGuidance(text, { ...surface, outputMode: 'console' })
@@ -277,15 +320,15 @@ await test('the sandbox lesson names both legal values and the full-access prohi
 
 await test('a reported sandbox mode keeps only its own tier', () => {
   const text = loadBatchingGuidance()
-  const full = renderBatchingGuidance(text, { loader: true, resident: [], sandbox: 'danger-full-access', outputMode: 'return' })
+  const full = renderBatchingGuidance(text, { loader: true, resident: [], loadable: ['ops_read_files'], sandbox: 'danger-full-access', outputMode: 'return' })
   assert.match(full, /## Sandbox permissions - current mode: danger-full-access/)
   assert.match(full, /widest tier: never send `sandbox_permissions` or/)
   assert.equal(full.includes('**read-only**'), false, 'inactive tiers are not primed')
-  const readOnly = renderBatchingGuidance(text, { loader: true, resident: [], sandbox: 'read-only', outputMode: 'return' })
+  const readOnly = renderBatchingGuidance(text, { loader: true, resident: [], loadable: ['ops_read_files'], sandbox: 'read-only', outputMode: 'return' })
   assert.match(readOnly, /## Sandbox permissions - current mode: read-only/)
   assert.match(readOnly, /To write, send/)
   assert.equal(readOnly.includes('**danger-full-access**'), false, 'inactive tiers are gone here too')
-  const workspace = renderBatchingGuidance(text, { loader: true, resident: [], sandbox: 'workspace-write', outputMode: 'return' })
+  const workspace = renderBatchingGuidance(text, { loader: true, resident: [], loadable: ['ops_read_files'], sandbox: 'workspace-write', outputMode: 'return' })
   assert.match(workspace, /## Sandbox permissions - current mode: workspace-write/)
   assert.match(workspace, /leave the workspace/)
   assert.equal(workspace.includes('**read-only**'), false)
@@ -304,9 +347,53 @@ await test('a loader-less scope keeps the sandbox tier and drops the load step t
   assert.ok(rendered.includes('ops_glob'), 'the published surface is still listed')
 })
 
+await test('a narrow loader pool never demonstrates an unavailable reader or load argument', () => {
+  for (const resident of [[], ['ops_inspect_local_file']]) {
+    const lesson = renderBatchingGuidance(loadBatchingGuidance(), {
+      loader: true, resident, loadable: ['ops_stat'], sandbox: 'read-only',
+    })
+    const step = lesson.split(LOAD_SECTION_HEADING)[1].split('## ')[0]
+    assert.doesNotMatch(step, /"glob"|"read_files"/)
+    assert.match(step, /ops_stat/)
+    if (resident.length === 0) assert.doesNotMatch(step, /ops_inspect_local_file/)
+  }
+})
+
+await test('the exact-path example follows its own batching advice', () => {
+  const lesson = renderBatchingGuidance(loadBatchingGuidance(), {
+    loader: false, resident: ['ops_inspect_local_file'], loadable: [],
+  })
+  const example = lesson.match(/```ts\n(\/\/ plan: read the manifest head[\s\S]*?)```/u)?.[1]
+  assert.ok(example)
+  assert.deepEqual(violationsOf(analyzeProgram(example)), { plan: false, bypass: false, shape: false })
+})
+
+await test('trajectories use only the tools the current surface can reach', () => {
+  const text = loadBatchingGuidance()
+  const narrow = renderBatchingGuidance(text, {
+    loader: false, resident: ['ops_inspect_local_file'], loadable: ['ops_read_files', 'ops_edit_file'],
+  })
+  assert.deepEqual([...narrow.matchAll(/tools\.(ops_\w+)\(/gu)].map(match => match[1]), ['ops_inspect_local_file'])
+  assert.match(narrow, /## Common mistakes/)
+  assert.doesNotMatch(narrow, /ops_(?:glob|grep|read_files|edit_file|stat)\b/)
+
+  const readOnly = renderBatchingGuidance(text, {
+    loader: true, resident: ['ops_inspect_local_file'],
+    loadable: ['ops_glob', 'ops_grep', 'ops_read_files', 'ops_stat'], sandbox: 'read-only',
+  })
+  assert.match(readOnly, /## Trajectory 4 - paging/)
+  assert.doesNotMatch(readOnly, /ops_edit_file/)
+
+  const residentReads = renderBatchingGuidance(text, {
+    loader: false, resident: ['ops_read_files'], loadable: [], sandbox: 'read-only',
+  })
+  assert.match(residentReads, /## Trajectory 4 - paging/)
+  assert.doesNotMatch(residentReads, /tools\.ops_(?:glob|grep|stat|edit_file)\(/)
+})
+
 await test('a drifted sandbox anchor inserts the tier instead of silently dropping it', () => {
   const drifted = '# Batch tool calls\n\nintro\n## Step 0 - the plan line\nbody\n'
-  const out = renderBatchingGuidance(drifted, { loader: true, resident: [], sandbox: 'danger-full-access', outputMode: 'return' })
+  const out = renderBatchingGuidance(drifted, { loader: true, resident: [], loadable: ['ops_read_files'], sandbox: 'danger-full-access', outputMode: 'return' })
   assert.match(out, /## Sandbox permissions - current mode: danger-full-access/)
   assert.ok(out.includes('## Step 0 - the plan line'), 'the following section survives')
   assert.ok(out.startsWith('# Batch tool calls'), 'the H1 stays first')
@@ -328,23 +415,6 @@ await test('a loader-less scope is never taught to load', () => {
   for (const kept of ['# Batch tool calls', '## Step 1 - split by dependency', '## Step 2 - reconcile', '## Common mistakes', '// plan:']) {
     assert.ok(rendered.includes(kept), kept)
   }
-})
-
-await test('a narrow or read-only surface narrows the lists, never the shipped trajectories', () => {
-  // #1062: the renderer substitutes the sandbox tier and, without a loader, the load
-  // step. Everything else ships verbatim, so a read-only scope whose pool omits a
-  // write API still reads the shipped `ops_edit_file` trajectory: the surface narrows
-  // the lists the scope composes, it does not rewrite the examples. Pinned because the
-  // documented limit is deliberate, not an oversight.
-  const text = loadBatchingGuidance()
-  const narrow = renderBatchingGuidance(text, { loader: false, resident: ['ops_read_files'], loadable: [], sandbox: 'read-only', outputMode: 'neutral' })
-  const step = narrow.slice(narrow.indexOf('## Step 3 - call what is published'))
-  const list = step.slice(0, step.indexOf('\n## '))
-  assert.ok(list.includes('ops_read_files'), 'the list names what this scope publishes')
-  assert.equal(list.includes('ops_edit_file'), false, 'the composed list omits an unreachable write API')
-  const trajectory = text.slice(text.indexOf('## Trajectory 3'), text.indexOf('## Trajectory 4'))
-  assert.ok(trajectory.includes('tools.ops_edit_file({'), 'the shipped trajectory is a write example')
-  assert.ok(narrow.includes(trajectory), 'the shipped trajectory arrives verbatim')
 })
 
 await test('a scope that publishes nothing says so', () => {

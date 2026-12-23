@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Registry from '@deepseek-ai/dsh-typert-registry'
 import Gateway from '@deepseek-ai/dsh-api-gateway'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
+import { NIUBASH_PIN } from '../lib/cli/niubash-payload.js'
 import { RuntimeActions } from '../lib/settings/runtime-actions.js'
 import { gitBashCandidates } from '../lib/shells/manager.js'
 import { RUNTIME_DESCRIPTORS } from '../lib/settings/runtime-contract.js'
@@ -38,6 +39,33 @@ await test('runtime previews never start a process and unknown/unavailable actio
   assert.equal(unsupported.plan('upgrade-pwsh').available, false)
   assert.equal((await service.execute('unknown', active())).effectState, 'none')
   assert.equal(calls, 0)
+})
+await test('install progress measures only the active plan’s private download and cleans it up', async () => {
+  let pending, temp, launch
+  const opts = options('bytes')
+  opts.run = runtimeProcessRunner({ spawn(spec) {
+    launch = spec
+    return { done: new Promise(resolve => { pending = resolve }) }
+  } }, opts.env)
+  const service = new RuntimeActions(opts), plan = service.plan('install-bash')
+  assert.equal(plan.installHome, opts.env.DSH_HOME)
+  assert.equal(service.installProgress(plan.id), null)
+  const execution = service.execute(plan.id, active())
+  try {
+    temp = launch.env.TEMP
+    assert.ok(temp && path.isAbsolute(temp))
+    assert.equal(launch.env.TMPDIR, temp); assert.equal(launch.env.TMP, temp)
+    assert.equal(service.installProgress(plan.id), null)
+    const scratch = fs.mkdtempSync(path.join(temp, 'dsh-ops-niubash-'))
+    const file = path.join(scratch, NIUBASH_PIN.archive)
+    fs.writeFileSync(file, 'part')
+    assert.deepEqual(service.installProgress(plan.id), { bytes: 4, total: NIUBASH_PIN.archiveBytes })
+    fs.appendFileSync(file, 'more')
+    assert.equal(service.installProgress(plan.id).bytes, 8)
+    assert.equal(service.installProgress(service.plan('install-bash').id), null)
+  } finally { pending({ exitCode: 1, signal: null }); await execution }
+  assert.equal(service.installProgress(plan.id), null)
+  assert.equal(fs.existsSync(temp), false)
 })
 await test('a reviewed install uses the fixed absolute CLI and a one-use plan', async () => {
   const calls = []
@@ -134,6 +162,9 @@ await test('real gateway validates exact named inputs before action and withdraw
     await assert.rejects(invoke('plan', { action: 'command' }), /failed boundary validation/)
     await assert.rejects(invoke('plan', { action: 'install-bash', command: 'arbitrary' }), /unexpected/)
     await assert.rejects(invoke('execute', { id: 'not-a-plan' }), /failed boundary validation/)
+    await assert.rejects(invoke('installProgress', { id: 'bad' }), /failed boundary validation/)
+    await assert.rejects(invoke('installProgress', { id: 'a'.repeat(36), path: 'other' }), /unexpected/)
+    assert.equal(await invoke('installProgress', { id: 'a'.repeat(36) }), null)
     // The selection is one strict object; the legacy bare string and stray keys are refused.
     await assert.rejects(invoke('select', { source: 'niubash' }), /args fields do not match the descriptor/)
     await assert.rejects(invoke('select', { selection: { source: 'niubash', path: 'x' } }), /failed boundary validation/)
@@ -151,13 +182,14 @@ await test('actual host subprocess runs an absolute child and scrubs ambient DSH
     await ctx.plugin(Subprocess, {})
     const env = fixture('real-subprocess'), runner = runtimeProcessRunner(ctx.subprocess, env)
     const script = path.join(env.DSH_HOME, 'child.cjs'), output = path.join(env.DSH_HOME, 'child.json')
-    fs.writeFileSync(script, `require('node:fs').writeFileSync(process.argv[2], JSON.stringify({home:process.env.DSH_HOME, secret:process.env.DSH_OPS_SETTINGS_TEST_SECRET}));`)
+    fs.writeFileSync(script, `require('node:fs').writeFileSync(process.argv[2], JSON.stringify({home:process.env.DSH_HOME, temp:require('node:os').tmpdir(), secret:process.env.DSH_OPS_SETTINGS_TEST_SECRET}));`)
     const before = process.env.DSH_OPS_SETTINGS_TEST_SECRET
     process.env.DSH_OPS_SETTINGS_TEST_SECRET = 'must-not-forward'
     try {
-      const result = await runner([process.execPath, script, output], active())
+      const temp = fs.mkdtempSync(path.join(env.DSH_HOME, 'private-'))
+      const result = await runner([process.execPath, script, output], active(), temp)
       assert.equal(result.exitCode, 0)
-      assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), { home: env.DSH_HOME })
+      assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), { home: env.DSH_HOME, temp })
       assert.match((await runner(['relative.exe'], active())).error, /absolute executable/)
     } finally { if (before === undefined) delete process.env.DSH_OPS_SETTINGS_TEST_SECRET; else process.env.DSH_OPS_SETTINGS_TEST_SECRET = before }
   } finally { await ctx.fiber.dispose() }
@@ -207,11 +239,10 @@ await test('the executor choice is validated by the host, never by the page', ()
 await test('the snapshot reports every mode resolution and one shared executor', () => {
   const opts = options('snapshot-modes'), directory = managed(opts.env, '2.56.0.2')
   const file = path.join(directory, 'bin/bash.exe')
-  const configured = new RuntimeActions({ ...opts, config: () => ({
-    minimal: { bashPath: file }, standard: { bashPath: file }, ptc: { bashPath: file }, cordis: { bashPath: file },
-  }) })
+  const modeIds = ['minimal', 'standard', 'ptc', 'ops-ptc', 'cordis']
+  const configured = new RuntimeActions({ ...opts, config: () => Object.fromEntries(modeIds.map(id => [id, { bashPath: file }])) })
   const snapshot = configured.snapshot()
-  assert.deepEqual(snapshot.modes.map(mode => mode.id), ['minimal', 'standard', 'ptc', 'cordis'])
+  assert.deepEqual(snapshot.modes.map(mode => mode.id), modeIds)
   assert.ok(snapshot.modes.every(mode => mode.file === file && mode.engine === 'msys' && mode.source === 'config'))
   assert.equal(snapshot.bash?.file, file)
   // A disagreement is not flattened into a single answer.
@@ -219,7 +250,7 @@ await test('the snapshot reports every mode resolution and one shared executor',
   assert.equal(split.snapshot().bash, undefined)
   // Nothing configured: every mode answers from the deployment's own payload, or says it is missing.
   const empty = new RuntimeActions({ ...opts, config: () => ({}) }).snapshot()
-  assert.equal(empty.modes.length, 4)
+  assert.deepEqual(empty.modes.map(mode => mode.id), modeIds)
   assert.ok(empty.bash !== undefined)
   assert.ok(['niubash', 'none'].includes(empty.bash.engine))
   if (empty.bash.engine === 'none') assert.match(empty.bash.detail, /Niubash/i)
@@ -246,4 +277,35 @@ await test('installer failures never report applied effects without successful s
     assert.equal(result.effectState, effect)
   }
 })
+await test('the installed wizard RPCs preview and merge through the owner gateway without a second model call', async () => {
+  const ctx = new Context(); ctx.logger.level = 0
+  const file = 'gateway-catalog.json', absolute = path.join(TEST_HOME, file)
+  const item = id => ({ id, name: id, description: 'Fixture', kind: 'host', target: id })
+  fs.writeFileSync(absolute, JSON.stringify({ version: 2, tools: [item('manual')] }))
+  const refreshed = []
+  let calls = 0
+  try {
+    ctx.provide('remoteAccess', { decide: () => ({ kind: 'allow' }) })
+    ctx.provide('llm', { listProviders: () => [{ id: 'p' }], listModels: async () => [{ id: 'm' }],
+      async *stream() { calls++; yield { type: 'text-delta', text: JSON.stringify({ tools: [item('fresh')] }) } } })
+    ctx.provide('tools', { definitions: () => [{ name: 'fresh' }] })
+    ctx.on('dsh-ops/catalog-saved', path => refreshed.push(path))
+    await ctx.plugin(Registry); await ctx.plugin(Subprocess, {}); await ctx.plugin(Gateway, {})
+    await ctx.plugin({ apply: inner => mountRuntimeSettings(inner, { config: () => ({ 'ops-ptc': { toolIndexFile: file } }) }) })
+    await new Promise(resolve => setImmediate(resolve))
+    const peer = ownerPeer(ctx, active())
+    const invoke = (method, args) => ctx.typertGateway.invoke({ namespace: 'opsSettings', method, args, peer })
+    const proposal = await invoke('wizardRun', { choice: { provider: 'p', model: 'm' } })
+    assert.equal(proposal.status, 'preview', JSON.stringify(proposal))
+    const decision = { id: proposal.preview.id, mode: 'merge' }
+    await assert.rejects(invoke('wizardApply', { decision: { ...decision, file: 'elsewhere' } }), /failed boundary validation/)
+    assert.deepEqual(refreshed, [])
+    const saved = await invoke('wizardApply', { decision })
+    assert.equal(saved.status, 'written', JSON.stringify(saved))
+    assert.equal(calls, 1)
+    assert.deepEqual(refreshed, [absolute])
+    assert.deepEqual(JSON.parse(fs.readFileSync(absolute)).tools, [item('manual'), item('fresh')])
+  } finally { await ctx.fiber.dispose() }
+})
+
 report('settings-runtime')

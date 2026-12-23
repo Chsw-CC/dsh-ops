@@ -7,8 +7,9 @@
  * renders nothing at all, matching the proposal in issue #462.
  */
 import type { PluginDetailProps } from '../adapter/dsh/types.js'
-import type { DefaultPresetResult, RuntimeRemote, RuntimeSnapshot } from '../settings/runtime-contract.js'
+import type { DefaultPresetResult, RuntimeRemote, RuntimeResult, RuntimeSnapshot } from '../settings/runtime-contract.js'
 import { useEffect, useState } from 'react'
+import { DownloadProgress, ManualInstall } from './install-progress.js'
 import { useRuntime } from './runtime.js'
 import { PLAN_KEYS } from './locales.js'
 import { ROW_ID } from './row-schema.js'
@@ -20,13 +21,22 @@ const PACKAGE = 'dsh-ops'
 /** The companion plugin this page can install; the only spec it is allowed to pass. */
 const PWSH7 = 'dsh-win-pwsh7'
 
-/** The host installer surface this page uses (a subset of `pluginManager`). */
+/**
+ * The host installer surface this page uses (a subset of `pluginManager`).
+ *
+ * Upstream exports no type under this name: the Host's contract lives in the
+ * generated `@deepseek-ai/dsh-plugin-manager/remote` declarations and in the
+ * `PluginManager` implementation, and neither is a browser-safe value this
+ * bundle may import. The members below are the endpoints this page calls, in
+ * the Host's argument order, so a shape change fails here instead of at
+ * runtime. `inspect` is optional because only the version preview uses it.
+ */
 export interface PluginInstaller {
   listPlugins(): Promise<unknown>
   /** The host requires the options object as a second argument, even when empty. */
   installBundle(spec: string, options?: Record<string, unknown>): Promise<unknown>
   /** Optional: resolve the spec first, so the preview can name the version. */
-  inspect?(spec: string): Promise<unknown>
+  inspect?(spec: string, options: { registry?: string }, signal: AbortSignal): Promise<unknown>
 }
 
 type CompanionStatus = { state: 'unknown' | 'absent' } | { state: 'present'; version?: string }
@@ -114,7 +124,7 @@ export function statusView(snapshot: RuntimeSnapshot | undefined, t: Translator)
     { label: t('statusGit'), value: snapshot.git.length === 0 ? none(t) : snapshot.git.join(', ') },
     { label: t('statusPwsh'), value: snapshot.powerShell.supported
       ? `${t('statusPwshReady')}${snapshot.powerShell.version === undefined ? '' : `（${snapshot.powerShell.version}）`}`
-      : (snapshot.powerShell.unavailable ?? none(t)) },
+      : planLine(snapshot.powerShell.unavailable ?? none(t), t) },
   ]
   return { summary, facts, note }
 }
@@ -130,7 +140,46 @@ export function planLine(line: string, t: Translator): string {
   if (directory !== null) return t('planInstallInto', { directory: directory[1] })
   if (line.startsWith('The pinned archive and executable are verified')) return t('planVerified')
   if (line.startsWith('Stop running Bash jobs before removal')) return t('planStopJobs')
+  if (line.startsWith('Unowned directories exist')) return t('planUnowned')
+  if (line.startsWith('Niubash installation is available only')) return t('planUnsupported')
+  if (line.startsWith('No receipt-owned managed Bash')) return t('planNothing')
+  if (line.startsWith('Keep unowned directory: ')) return t('planKeep', { directory: line.slice('Keep unowned directory: '.length) })
+  if (line.startsWith('Old managed version may be replaced: ')) return t('planReplace', { directory: line.slice('Old managed version may be replaced: '.length) })
+  if (line.startsWith('This action is Windows-only.')) return t('pwshUnsupported')
+  if (line.startsWith('WinGet is unavailable.')) return t('pwshMissing')
   return line
+}
+
+function receipt(result: RuntimeResult, t: Translator): string {
+  const { status, message } = result
+  switch (status) {
+    case 'busy': return t('resultBusy')
+    case 'cancelled': return t('resultCancelled')
+    case 'stale': return t('resultStale')
+    case 'no-update': return t('resultNone')
+    case 'unavailable': return t('resultUnavailable')
+    case 'completed':
+      if (message.startsWith('Managed Bash installation completed.')) return t('resultInstalled')
+      if (message.startsWith('Removed the reviewed managed Bash directories.')) return t('resultRemoved')
+      return t('resultApplied')
+    case 'failed': {
+      const suffix = ' Inspect managed Bash status; diagnostic details remain on the host.'
+      if (!message.endsWith(suffix)) return t('resultFailed') + message
+      const detail = message.slice(0, -suffix.length)
+      return detail === 'Installer failed.' ? t('resultInstallFailed') : `${t('resultInstallFailed')} ${detail}`
+    }
+  }
+}
+
+/** Asking twice on the first button only disarms it; confirmation is a separate target. */
+function CancelAction({ cancel, t }: { cancel(): void; t: Translator }) {
+  const [state, setState] = useState<'idle' | 'confirm' | 'requested'>('idle')
+  return <div className="ops-actions">
+    <button type="button" className="ops-text-button" disabled={state === 'requested'} aria-expanded={state === 'confirm'}
+      onClick={() => setState(state === 'confirm' ? 'idle' : 'confirm')}>{t(state === 'requested' ? 'cancelling' : 'cancel')}</button>
+    {state === 'confirm' && <button type="button" className="ops-small" onClick={() => { setState('requested'); cancel() }}>
+      {t('confirmCancel')}</button>}
+  </div>
 }
 
 /** Whether this subject has a status section at all. */
@@ -220,15 +269,23 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
     const timer = setInterval(() => setWorkElapsed(seconds => seconds + 1), 1000)
     return () => clearInterval(timer)
   }, [runtime.busy])
-  const openPwshPlan = async (): Promise<void> => {
-    setInstall('planned'); setPwshPlan({})
+  useEffect(() => {
+    if (install !== 'planned') return
+    setPwshPlan({})
     if (plugins?.inspect === undefined) return
-    try {
-      const answer = await plugins.inspect(PWSH7) as { status?: string; version?: string; reason?: string }
-      setPwshPlan({ ...(typeof answer?.version === 'string' ? { version: answer.version } : {}),
-        ...(answer?.status === 'accepted' || answer?.status === undefined ? {} : { reason: answer.reason ?? answer.status }) })
-    } catch { setPwshPlan({ reason: t('pwsh7PlanUnknown') }) }
-  }
+    const controller = new AbortController()
+    const { signal } = controller
+    const inspect = async (): Promise<void> => {
+      try {
+        const answer = await plugins.inspect!(PWSH7, {}, signal) as { status?: string; version?: string; reason?: string }
+        if (signal.aborted) return
+        setPwshPlan({ ...(typeof answer?.version === 'string' ? { version: answer.version } : {}),
+          ...(answer?.status === 'accepted' || answer?.status === undefined ? {} : { reason: answer.reason ?? answer.status }) })
+      } catch { if (!signal.aborted) setPwshPlan({ reason: t('pwsh7PlanUnknown') }) }
+    }
+    void inspect()
+    return () => controller.abort()
+  }, [install, plugins, t])
   // The companion plugin's own state: the host's plugin list is the only source.
   const [companion, setCompanion] = useState<CompanionStatus>({ state: 'unknown' })
   useEffect(() => {
@@ -244,10 +301,15 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
     if (plugins === undefined) return
     setInstall('running')
     try {
-      const result = await plugins.installBundle(PWSH7, {}) as { application?: string; reason?: string; message?: string; error?: { message?: string } } | undefined
+      const result = await plugins.installBundle(PWSH7, {}) as {
+        application?: string; reason?: unknown; message?: unknown
+        error?: { diagnostic?: unknown; code?: unknown; message?: unknown }
+      } | undefined
       if (result?.application === 'failed' || result?.application === 'cancelled') {
-        // Keep the host's own words: a generic refusal hides the only actionable detail.
-        setInstallError(result.reason ?? result.error?.message ?? result.message ?? '')
+        const { error } = result
+        const detail = [error?.diagnostic, error?.code, result.reason, error?.message, result.message]
+          .find((value): value is string => typeof value === 'string' && value.trim() !== '')
+        setInstallError(detail ?? '')
         setInstall('failed'); return
       }
       setCompanion({ state: 'present' }); setInstall('done')
@@ -267,11 +329,12 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
       <div className="ops-detail-head">
         <h3 className="ops-detail-title">{t('runtimeTitle')}</h3>
         {runtime.at !== undefined && <span className="ops-detail-metric">{t('refreshedAt')} {runtime.at}</span>}
-        <button type="button" className="ops-small ops-detail-action" disabled={runtime.busy}
-          onClick={() => void runtime.refresh()}>{runtime.busy ? t('redetecting') : t('redetect')}</button>
+        <button type="button" className="ops-small ops-detail-action" disabled={runtime.busy || runtime.refreshing}
+          aria-busy={runtime.refreshing} onClick={() => void runtime.refresh()}>
+          {runtime.refreshing ? t('redetecting') : t('redetect')}</button>
       </div>
       {runtime.snapshot === undefined
-        ? <p className="ops-note" role="status">{runtime.message === '' ? t('noRuntime') : runtime.message}</p>
+        ? <p className="ops-note" role="status">{runtime.refreshing ? t('redetecting') : runtime.message || t('noRuntime')}</p>
         : <>
           <div className="ops-status-body">
             <p className="ops-status-lead">{view.summary}</p>
@@ -286,10 +349,10 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
                   className="ops-link ops-row-action" disabled={runtime.busy}
                   onClick={() => void runtime.preview('remove-bash')}>{t('removeAction')}</button>}</>}</dd></div>}
               <div><dt>{t('pwsh7Plugin')}</dt><dd>{companion.state === 'present'
-                ? `${t('pwsh7Present')}${(companion.version ?? runtime.snapshot?.companion) === undefined ? '' : `（${companion.version ?? runtime.snapshot?.companion}）`}`
+                ? `${t('pwsh7Present')}（${companion.version?.trim() || runtime.snapshot.companion?.trim() || t('pwsh7VersionUnavailable')}）`
                 : companion.state === 'unknown' ? t('pwsh7Unknown')
                 : <>{t('pwsh7Absent')}{plugins !== undefined && <button type="button" className="ops-link ops-row-action"
-                  aria-label={t('installPwsh7')} onClick={() => void openPwshPlan()}>{t('installAction')}</button>}</>}</dd></div></dl>
+                  aria-label={t('installPwsh7')} onClick={() => setInstall('planned')}>{t('installAction')}</button>}</>}</dd></div></dl>
             <p className="ops-status-note">{view.note}</p>
           </div>
         </>}
@@ -309,11 +372,11 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
         {install === 'running' ? t('pwsh7Installing', { seconds: elapsed }) : install === 'done' ? t('pwsh7Installed') : `${t('pwsh7Failed')}${installError === '' ? '' : ` ${installError}`}`}
       </p>}
       {runtime.plan !== undefined && <div className="ops-preview" role="region" aria-label={t('preview')}>
-        {/* The host plans in English; the page states the action in its own language and
-            keeps the host's exact lines behind a disclosure as technical detail. */}
         <p className="ops-status-lead">{t(PLAN_KEYS[runtime.plan.action] ?? PLAN_KEYS['install-bash'])}</p>
         <ul>{runtime.plan.details.map((line, index) => <li key={index}>{planLine(line, t)}</li>)}</ul>
-        {runtime.plan.reason !== undefined && <p className="ops-note" role="status">{runtime.plan.reason}</p>}
+        {runtime.plan.reason !== undefined && <p className="ops-note" role="status">{planLine(runtime.plan.reason, t)}</p>}
+        {runtime.plan.action === 'install-bash' && runtime.plan.installHome && runtime.plan.available &&
+          <ManualInstall key={runtime.plan.id} home={runtime.plan.installHome} t={t} />}
         <div className="ops-actions">
           <button type="button" className="ops-primary" disabled={!runtime.plan.available || runtime.busy}
             onClick={() => void runtime.execute()}>{t('execute')}</button>
@@ -322,11 +385,10 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
         </div>
       </div>}
       {runtime.busy && <p className="ops-note" role="status">{t('busySeconds', { seconds: workElapsed })}</p>}
-      {runtime.busy && <button type="button" className="ops-text-button" onClick={() => runtime.cancel()}>{t('cancel')}</button>}
+      {runtime.busy && runtime.plan?.action === 'install-bash' && <DownloadProgress api={api} id={runtime.plan.id} t={t} />}
+      {runtime.busy && runtime.plan && <CancelAction key={runtime.plan.id} cancel={runtime.cancel} t={t} />}
       {runtime.result !== undefined && <div className="ops-result" role="status">
-        {/* The host answers in English; show a localised summary and keep its sentence
-            only when it explains a failure. */}
-        <p>{runtime.result.status === 'completed' ? t('resultApplied') : `${t('resultFailed')}${runtime.result.message}`}</p>
+        <p>{receipt(runtime.result, t)}</p>
         {runtime.result.exitCode !== undefined && <p>{t('exitCode')}: {runtime.result.exitCode ?? '—'}</p>}
         {runtime.result.effectState === 'unknown' && <p>{t('unknownEffect')}</p>}
       </div>}
